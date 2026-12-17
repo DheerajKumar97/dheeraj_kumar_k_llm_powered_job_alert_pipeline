@@ -10,13 +10,17 @@ import pytest
 from job_alert.config import IST, Config
 from job_alert.rules import (
     EMAIL_COLUMNS,
+    canonical_job_key,
+    classify_freshness_bucket,
     escape_html_cell,
     evaluate_job,
     extract_experience_level,
     format_posted_ist,
     format_relative_posted,
     format_role_priority,
+    is_bangalore_or_india_remote,
     is_obviously_non_india_location,
+    is_potential_bangalore_or_remote,
     is_within_24_hours,
     match_role_priority,
     normalize_location,
@@ -164,6 +168,35 @@ class TestLocationRules:
         assert priority_label_to_rank("Priority 2") == 2
         assert priority_label_to_rank("Priority 3") == 3
         assert priority_label_to_rank(None) == 99
+
+    def test_classify_freshness_bucket_strict_24h_and_date_verification(self) -> None:
+        now = datetime(2026, 12, 17, 10, 0, tzinfo=IST)
+        assert classify_freshness_bucket(now - timedelta(hours=3), now, is_exact_time=True) == "verified"
+        assert classify_freshness_bucket(now - timedelta(hours=24), now, is_exact_time=True) == "verified"
+        assert classify_freshness_bucket(now - timedelta(hours=25), now, is_exact_time=True) is None
+        assert classify_freshness_bucket(now + timedelta(minutes=10), now, is_exact_time=True) is None
+        assert classify_freshness_bucket(datetime(2026, 12, 16, 0, 0, tzinfo=IST), now, is_exact_time=False) == "date_verification_required"
+        assert classify_freshness_bucket(datetime(2026, 12, 15, 0, 0, tzinfo=IST), now, is_exact_time=False) is None
+        assert classify_freshness_bucket(now, now, is_exact_time=False, date_not_listed=True) == "date_verification_required"
+
+    def test_bangalore_india_remote_and_canonical_key(self) -> None:
+        assert is_bangalore_or_india_remote("Bengaluru", "Hybrid") == "Bangalore"
+        assert is_bangalore_or_india_remote("Remote - India", "Remote") == "Remote"
+        assert is_bangalore_or_india_remote("India", "Remote") == "Remote"
+        assert is_bangalore_or_india_remote("Hyderabad", "Hybrid") is None
+        assert is_bangalore_or_india_remote("Remote - US", "Remote") is None
+
+        assert is_potential_bangalore_or_remote("Bengaluru, India") is True
+        assert is_potential_bangalore_or_remote("Remote - India") is True
+        assert is_potential_bangalore_or_remote("5 Locations") is True
+        assert is_potential_bangalore_or_remote("Hyderabad, India") is False
+        assert is_potential_bangalore_or_remote("London, UK") is False
+
+        assert canonical_job_key("AlphaCo", "Sr. BI Engineer", "Bangalore") == (
+            "alphaco",
+            "senior bi engineer",
+            "bangalore",
+        )
 
 
 class TestDateTimeAndInclusion:

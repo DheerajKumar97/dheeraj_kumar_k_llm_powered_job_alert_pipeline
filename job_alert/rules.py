@@ -482,6 +482,84 @@ def priority_label_to_rank(label: Optional[str]) -> int:
     return mapping.get((label or "").strip(), 99)
 
 
+_NON_BANGALORE_INDIA_CITY_RE = re.compile(
+    r"\b(?:hyderabad|chennai|pune|mumbai|gurgaon|gurugram|noida|delhi|ncr|kolkata|"
+    r"ahmedabad|kochi|coimbatore|jaipur|indore|chandigarh|trivandrum|"
+    r"thiruvananthapuram|bhubaneswar|nagpur|vadodara|mysore|mysuru)\b",
+    re.I,
+)
+
+
+def classify_freshness_bucket(
+    posted: Optional[datetime],
+    now: datetime,
+    is_exact_time: bool = True,
+    date_not_listed: bool = False,
+    max_age_hours: int = 24,
+) -> Optional[str]:
+    """Classify freshness into 'verified' (exact <=24h), 'date_verification_required', or None."""
+    if date_not_listed:
+        return "date_verification_required"
+    if posted is None:
+        return None
+    now_ist = now.astimezone(IST) if now.tzinfo else now.replace(tzinfo=IST)
+    posted_ist = posted.astimezone(IST) if posted.tzinfo else posted.replace(tzinfo=IST)
+    if is_exact_time:
+        delta = now_ist - posted_ist
+        if timedelta(0) <= delta <= timedelta(hours=max_age_hours):
+            return "verified"
+        return None
+    day_diff = (now_ist.date() - posted_ist.date()).days
+    if 0 <= day_diff <= 1:
+        return "date_verification_required"
+    return None
+
+
+def is_bangalore_or_india_remote(
+    location: Optional[str],
+    work_mode: str = "",
+) -> Optional[str]:
+    """Return 'Bangalore' or 'Remote' when location matches Bangalore or India Remote."""
+    direct = normalize_location(location)
+    if direct in ("Bangalore", "Remote"):
+        return direct
+    if work_mode.strip().lower() == "remote":
+        loc_str = (location or "").strip()
+        if not loc_str or loc_str.lower() in ("not specified", "remote", "anywhere"):
+            return "Remote"
+        if re.search(r"\bindia\b", loc_str, re.I):
+            return normalize_location(f"{loc_str} Remote")
+    return None
+
+
+def is_potential_bangalore_or_remote(location: Optional[str]) -> bool:
+    """Pre-filter before OpenAI: allow Bangalore, Remote, ambiguous India, or unspecified."""
+    if not location or not location.strip():
+        return True
+    low = location.strip().lower()
+    if low in ("not specified", "india", "remote", "anywhere", "global", "worldwide"):
+        return True
+    if re.search(r"\b\d+\s+locations?\b", low):
+        return True
+    if normalize_location(location) in ("Bangalore", "Remote"):
+        return True
+    if re.search(r"\bindia\b", low) and not is_obviously_non_india_location(location):
+        if re.search(r"\b(?:remote|bangalore|bengaluru)\b", low):
+            return True
+        if "hybrid" not in low and not _NON_BANGALORE_INDIA_CITY_RE.search(low):
+            return True
+    return False
+
+
+def canonical_job_key(company_name: str, title: str, location_label: str) -> tuple[str, str, str]:
+    """Return normalized deduplication key for consolidating duplicate job listings."""
+    return (
+        company_name.strip().lower(),
+        _normalize_role_text(title),
+        (location_label or "").strip().lower(),
+    )
+
+
 def sanitize_csv_cell(value: object) -> str:
     """Prefix dangerous formula starters to prevent CSV/Excel spreadsheet injection."""
     s = str(value)

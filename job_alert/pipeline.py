@@ -18,11 +18,15 @@ from job_alert.clients import (
 )
 from job_alert.config import Config
 from job_alert.rules import (
+    canonical_job_key,
+    classify_freshness_bucket,
     evaluate_job,
     format_posted_ist,
     format_relative_posted,
     format_role_priority,
+    is_bangalore_or_india_remote,
     is_obviously_non_india_location,
+    is_potential_bangalore_or_remote,
     is_within_24_hours,
     parse_posted_time_info,
     priority_label_to_rank,
@@ -126,7 +130,7 @@ def _filter_fresh_india_candidates(
     logger: Callable[[str], None],
     max_candidates_per_company: int = 10,
 ) -> list[dict[str, Any]]:
-    """Filter jobs by 7-day freshness and exclude obviously non-India locations."""
+    """Filter jobs by freshness (default 24h) and Bangalore/India-Remote location."""
     matching: list[dict[str, Any]] = []
     for job in raw_jobs:
         ok, loc_label, role_priority, skip_reason = evaluate_job(
@@ -143,6 +147,10 @@ def _filter_fresh_india_candidates(
             logger(f"SKIP {name} | {job['title']}: non-India location ({loc_label})")
             continue
 
+        if config.strict_bangalore_remote and not is_potential_bangalore_or_remote(loc_label):
+            logger(f"SKIP {name} | {job['title']}: non-Bangalore/non-Remote ({loc_label})")
+            continue
+
         raw_posted = job.get("posted")
         date_not_listed = False
         if raw_posted is None and job.get("within_week_hint"):
@@ -155,20 +163,113 @@ def _filter_fresh_india_candidates(
         else:
             posted_dt, is_exact = parse_posted_time_info(raw_posted, now=now)
 
+        freshness_bucket = classify_freshness_bucket(
+            posted_dt,
+            now,
+            is_exact_time=is_exact,
+            date_not_listed=date_not_listed,
+            max_age_hours=config.max_age_hours,
+        )
+        if freshness_bucket is None:
+            logger(f"SKIP {name} | {job['title']}: older than {config.max_age_hours} hours")
+            continue
+
+        is_website = bool(job.get("is_website_job", not is_fallback))
+        source_board = job.get("source_board")
+        ext_url = job.get("external_url") or job.get("url")
         matching.append(
             {
                 **job,
                 "posted": posted_dt,
                 "is_exact_time": is_exact,
                 "date_not_listed": date_not_listed,
+                "freshness_bucket": freshness_bucket,
                 "location_label": loc_label,
                 "role_priority": role_priority,
-                "is_website_job": bool(job.get("is_website_job", not is_fallback)),
+                "is_website_job": is_website,
+                "website_url": job["url"] if is_website else "",
+                "linkedin_url": ext_url if source_board == "linkedin" else "",
+                "naukri_url": ext_url if source_board == "naukri" else "",
             }
         )
 
     matching = sort_jobs_newest_first(matching, lambda j: j["posted"])
     return matching[:max_candidates_per_company]
+
+
+def consolidate_candidates(
+    items: list[tuple[str, dict[str, str], dict[str, Any]]],
+) -> list[tuple[str, dict[str, str], dict[str, Any]]]:
+    """Consolidate duplicate listings across Website, LinkedIn, and Naukri into one entry."""
+    consolidated: list[tuple[str, dict[str, str], dict[str, Any]]] = []
+    key_to_idx: dict[tuple[str, str, str], int] = {}
+    url_to_idx: dict[str, int] = {}
+
+    for name, profile, job in items:
+        loc_for_key = job.get("strict_location") or job.get("ai_location") or job.get("location_label") or ""
+        c_key = canonical_job_key(name, job["title"], loc_for_key)
+        urls = [
+            u for u in (
+                job.get("website_url"),
+                job.get("linkedin_url"),
+                job.get("naukri_url"),
+                job.get("url"),
+            )
+            if u
+        ]
+
+        existing_idx = key_to_idx.get(c_key)
+        if existing_idx is None:
+            for u in urls:
+                if u in url_to_idx:
+                    existing_idx = url_to_idx[u]
+                    break
+
+        if existing_idx is None:
+            idx = len(consolidated)
+            merged_profile = dict(profile)
+            merged_job = dict(job)
+            consolidated.append((name, merged_profile, merged_job))
+            key_to_idx[c_key] = idx
+            for u in urls:
+                url_to_idx[u] = idx
+            continue
+
+        _, cur_profile, cur_job = consolidated[existing_idx]
+        for mail_key in ("website", "official_email", "hr_email"):
+            if not cur_profile.get(mail_key) and profile.get(mail_key):
+                cur_profile[mail_key] = profile[mail_key]
+
+        for url_key in ("website_url", "linkedin_url", "naukri_url"):
+            if not cur_job.get(url_key) and job.get(url_key):
+                cur_job[url_key] = job[url_key]
+        if job.get("is_website_job"):
+            cur_job["is_website_job"] = True
+            if job.get("url"):
+                cur_job["url"] = job["url"]
+
+        if cur_job.get("freshness_bucket") != "verified" and job.get("freshness_bucket") == "verified":
+            cur_job["freshness_bucket"] = "verified"
+            cur_job["posted"] = job["posted"]
+            cur_job["is_exact_time"] = job.get("is_exact_time", True)
+            cur_job["date_not_listed"] = job.get("date_not_listed", False)
+
+        cur_rank = priority_label_to_rank(cur_job.get("ai_priority"))
+        new_rank = priority_label_to_rank(job.get("ai_priority"))
+        if new_rank < cur_rank:
+            cur_job["ai_priority"] = job.get("ai_priority")
+        if int(job.get("ai_score") or 0) > int(cur_job.get("ai_score") or 0):
+            cur_job["ai_score"] = job.get("ai_score")
+        if (
+            (not cur_job.get("ai_experience") or cur_job["ai_experience"].lower() == "not specified")
+            and job.get("ai_experience")
+        ):
+            cur_job["ai_experience"] = job["ai_experience"]
+
+        for u in urls:
+            url_to_idx[u] = existing_idx
+
+    return consolidated
 
 
 def _format_ai_location(location_clean: str, work_mode: str) -> str:
@@ -208,16 +309,18 @@ def _build_row(
         else job["title"]
     )
 
-    is_website_job = bool(job.get("is_website_job", True))
+    website_job_link = (job.get("website_url") or (job["url"] if job.get("is_website_job", True) else "")) or "-"
+    linkedin_link = links.get("linkedin") or job.get("linkedin_url") or "-"
+    naukri_link = links.get("naukri") or job.get("naukri_url") or "-"
+
     source_labels: list[str] = []
-    if is_website_job:
+    if website_job_link != "-":
         source_labels.append("Website")
-    if links.get("linkedin"):
+    if linkedin_link != "-":
         source_labels.append("LinkedIn")
-    if links.get("naukri"):
+    if naukri_link != "-":
         source_labels.append("Naukri")
     posted_source = ", ".join(source_labels)
-    website_job_link = job["url"] if is_website_job else "-"
 
     posted_ist = format_posted_ist(
         posted,
@@ -244,8 +347,8 @@ def _build_row(
         company_name,
         website,
         website_job_link,
-        links.get("linkedin", "-"),
-        links.get("naukri", "-"),
+        linkedin_link,
+        naukri_link,
         priority_cell,
         role_cell,
         posted_source,
@@ -363,12 +466,15 @@ def run_pipeline(
                 logger(f"ERROR {name}: {type(exc).__name__}: {exc}")
 
         # Phase 2: Clean Tavily LinkedIn/Naukri fallback for companies without fresh official hits
+        fallback_time_range = "day" if config.max_age_hours <= 24 else "week"
         for name, profile in fallback_queue:
             if tavily.remaining_budget <= 0:
                 logger(f"SKIP {name}: Tavily budget exhausted during board fallback")
                 continue
             try:
-                raw_jobs = search_board_fallback_jobs(name, tavily, now)
+                raw_jobs = search_board_fallback_jobs(
+                    name, tavily, now, time_range=fallback_time_range
+                )
                 kept = _filter_fresh_india_candidates(
                     raw_jobs, config, now, name, is_fallback=True, logger=logger
                 )
@@ -409,6 +515,22 @@ def run_pipeline(
                 )
                 continue
 
+            ai_location = _format_ai_location(
+                cached_cls["location_clean"], cached_cls["work_mode"]
+            )
+            strict_loc: Optional[str] = None
+            if config.strict_bangalore_remote:
+                strict_loc = (
+                    is_bangalore_or_india_remote(cached_cls["location_clean"], cached_cls["work_mode"])
+                    or is_bangalore_or_india_remote(job.get("location_label"))
+                )
+                if not strict_loc:
+                    logger(
+                        f"SKIP {name} | {job['title']}: "
+                        f"not Bangalore or India Remote ({ai_location})"
+                    )
+                    continue
+
             company_kept_counts[name] = company_kept_counts.get(name, 0) + 1
             qualified_candidates.append(
                 (
@@ -419,60 +541,74 @@ def run_pipeline(
                         "ai_priority": cached_cls["priority"],
                         "ai_score": cached_cls["relevance_score"],
                         "ai_experience": cached_cls["experience_level"],
-                        "ai_location": _format_ai_location(
-                            cached_cls["location_clean"], cached_cls["work_mode"]
-                        ),
+                        "ai_location": ai_location,
+                        "strict_location": strict_loc or ai_location,
                     },
                 )
             )
 
-        # Phase 4: Rank Priority 1 -> 2 -> 3, then highest AI score, then newest date
+        # Phase 4: Consolidate duplicates across Website/LinkedIn/Naukri and rank
+        qualified_candidates = consolidate_candidates(qualified_candidates)
         qualified_candidates = sorted(
             qualified_candidates,
             key=lambda item: (
                 priority_label_to_rank(item[2].get("ai_priority")),
                 -int(item[2].get("ai_score") or 0),
+                item[2].get("freshness_bucket") != "verified",
                 bool(item[2].get("date_not_listed", False)),
                 -item[2]["posted"].timestamp(),
             ),
         )
 
-        seen_rows: set[tuple[str, str, str]] = set()
+        verified_rows: list[list[str]] = []
+        verification_required_rows: list[list[str]] = []
         for name, profile, job in qualified_candidates:
-            dedupe_key = (
-                name.lower(),
-                job["title"].strip().lower(),
-                (job.get("ai_location") or "").lower(),
-            )
-            if dedupe_key in seen_rows:
-                continue
+            links: dict[str, str] = {}
+            if job.get("linkedin_url"):
+                links["linkedin"] = job["linkedin_url"]
+            if job.get("naukri_url"):
+                links["naukri"] = job["naukri_url"]
 
-            if job.get("is_website_job", True):
-                links: dict[str, str] = {}
+            if job.get("website_url") or job.get("is_website_job", True):
                 cached_match = store.get_match(job["url"], now)
                 if cached_match is not None or tavily.remaining_budget > 0:
                     try:
-                        links, skip_reason = confirm_external_listing(
-                            name, job, store, tavily, openai_matcher, now
+                        enriched_links, skip_reason = confirm_external_listing(
+                            name, job, store, tavily, openai_matcher, now, find_all_boards=True
                         )
+                        for k, v in enriched_links.items():
+                            if v and k not in links:
+                                links[k] = v
                         if not links and skip_reason:
                             logger(f"INFO {name} | {job['title']}: {skip_reason} (keeping Website post)")
                     except Exception as exc:
                         logger(f"WARN {name} | {job['title']}: external confirmation failed ({type(exc).__name__}: {exc})")
-            else:
-                board = job.get("source_board")
-                ext_url = job.get("external_url") or job.get("url")
-                links = {board: ext_url} if board in ("linkedin", "naukri") and ext_url else {}
 
             row, row_err = _build_row(name, profile, job, links, now)
             if row is None:
                 logger(f"SKIP {name} | {job['title']}: {row_err}")
                 continue
-            seen_rows.add(dedupe_key)
-            rows.append(row)
+            if job.get("freshness_bucket") == "verified":
+                verified_rows.append(row)
+            else:
+                verification_required_rows.append(row)
 
-        emailer.send(rows, now, template_path=config.companies_path)
+        rows = verified_rows + verification_required_rows
+        emailer.send(
+            rows,
+            now,
+            template_path=config.companies_path,
+            verified_rows=verified_rows,
+            verification_required_rows=verification_required_rows,
+        )
         store.last_sent = slot
-        return {"sent": True, "reason": "ok", "slot": slot, "rows": rows}
+        return {
+            "sent": True,
+            "reason": "ok",
+            "slot": slot,
+            "rows": rows,
+            "verified_rows": verified_rows,
+            "verification_required_rows": verification_required_rows,
+        }
     finally:
         store.save(now)

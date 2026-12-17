@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from copy import copy
 from datetime import datetime
 import html
 import io
@@ -354,33 +355,88 @@ class BrevoClient:
         self._session = session or requests
 
     @staticmethod
+    def _write_worksheet_rows(ws: Any, rows: list[list[str]], header_template_ws: Any) -> None:
+        """Write exact 14-column header and sanitized data rows into a worksheet."""
+        col_count = max(header_template_ws.max_column, len(EMAIL_COLUMNS))
+        if ws is not header_template_ws:
+            for c_idx in range(1, col_count + 1):
+                src = header_template_ws.cell(row=1, column=c_idx)
+                dst = ws.cell(row=1, column=c_idx)
+                dst.value = src.value if src.value is not None else (
+                    EMAIL_COLUMNS[c_idx - 1] if c_idx <= len(EMAIL_COLUMNS) else None
+                )
+                if src.has_style:
+                    dst.font = copy(src.font)
+                    dst.fill = copy(src.fill)
+                    dst.border = copy(src.border)
+                    dst.alignment = copy(src.alignment)
+                col_letter = openpyxl.utils.get_column_letter(c_idx)
+                if col_letter in header_template_ws.column_dimensions:
+                    ws.column_dimensions[col_letter].width = (
+                        header_template_ws.column_dimensions[col_letter].width
+                    )
+
+        if ws.max_row > 1:
+            for r_idx in range(2, ws.max_row + 1):
+                for c_idx in range(1, col_count + 1):
+                    ws.cell(row=r_idx, column=c_idx).value = None
+            if ws.max_row > len(rows) + 1:
+                ws.delete_rows(len(rows) + 2, ws.max_row - (len(rows) + 1))
+
+        for row_offset, row in enumerate(rows, start=2):
+            for col_idx, val in enumerate(row, start=1):
+                ws.cell(row=row_offset, column=col_idx).value = sanitize_csv_cell(val)
+
+    @classmethod
     def build_xlsm_bytes(
+        cls,
         rows: list[list[str]],
         template_path: str | Path = "companies.xlsm",
+        verified_rows: Optional[list[list[str]]] = None,
+        verification_required_rows: Optional[list[list[str]]] = None,
     ) -> bytes:
-        """Populate the existing macro-enabled companies.xlsm template without recreating it."""
+        """Populate companies, Verified Jobs, and Date Verification Required in companies.xlsm."""
+        if verified_rows is None and verification_required_rows is None:
+            v_rows = list(rows)
+            d_rows: list[list[str]] = []
+        else:
+            v_rows = list(verified_rows or [])
+            d_rows = list(verification_required_rows or [])
+        combined = v_rows + d_rows if (verified_rows is not None or verification_required_rows is not None) else list(rows)
+
         wb = openpyxl.load_workbook(template_path, keep_vba=True)
         try:
-            ws = wb["companies"] if "companies" in wb.sheetnames else wb.active
-            col_count = max(ws.max_column, len(EMAIL_COLUMNS))
+            main_ws = wb["companies"] if "companies" in wb.sheetnames else wb.active
+            cls._write_worksheet_rows(main_ws, combined, main_ws)
 
-            # Clear existing rows below header without destroying formatting or VBA macros
-            if ws.max_row > 1:
-                for r_idx in range(2, ws.max_row + 1):
-                    for c_idx in range(1, col_count + 1):
-                        ws.cell(row=r_idx, column=c_idx).value = None
-                if ws.max_row > len(rows) + 1:
-                    ws.delete_rows(len(rows) + 2, ws.max_row - (len(rows) + 1))
-
-            for row_offset, row in enumerate(rows, start=2):
-                for col_idx, val in enumerate(row, start=1):
-                    ws.cell(row=row_offset, column=col_idx).value = sanitize_csv_cell(val)
+            for sheet_name, sheet_rows in (
+                ("Verified Jobs", v_rows),
+                ("Date Verification Required", d_rows),
+            ):
+                target_ws = wb[sheet_name] if sheet_name in wb.sheetnames else wb.create_sheet(sheet_name)
+                cls._write_worksheet_rows(target_ws, sheet_rows, main_ws)
 
             out = io.BytesIO()
             wb.save(out)
             return out.getvalue()
         finally:
             wb.close()
+
+    @staticmethod
+    def _render_html_table(title: str, rows: list[list[str]]) -> str:
+        headers_html = "".join(f"<th>{html.escape(col)}</th>" for col in EMAIL_COLUMNS)
+        body_html = "".join(
+            "<tr>" + "".join(f"<td>{escape_html_cell(val)}</td>" for val in row) + "</tr>"
+            for row in rows
+        )
+        return (
+            f"<h3>{html.escape(title)} ({len(rows)})</h3>"
+            "<table border='1' cellpadding='6' "
+            "style='border-collapse:collapse;font:13px Arial,sans-serif'>"
+            f"<thead><tr>{headers_html}</tr></thead>"
+            f"<tbody>{body_html}</tbody>"
+            "</table>"
+        )
 
     def build_email_payload(
         self,
@@ -389,25 +445,32 @@ class BrevoClient:
         sender_email: str,
         to_email: str,
         template_path: str | Path = "companies.xlsm",
+        verified_rows: Optional[list[list[str]]] = None,
+        verification_required_rows: Optional[list[list[str]]] = None,
     ) -> dict[str, Any]:
         """Construct the Brevo v3 /smtp/email JSON payload with companies.xlsm attachment."""
         now_ist = now.astimezone(IST) if now.tzinfo else now.replace(tzinfo=IST)
-        if rows:
-            headers_html = "".join(f"<th>{html.escape(col)}</th>" for col in EMAIL_COLUMNS)
-            body_html = "".join(
-                "<tr>" + "".join(f"<td>{escape_html_cell(val)}</td>" for val in row) + "</tr>"
-                for row in rows
-            )
-            html_content = (
-                "<table border='1' cellpadding='6' "
-                "style='border-collapse:collapse;font:13px Arial,sans-serif'>"
-                f"<thead><tr>{headers_html}</tr></thead>"
-                f"<tbody>{body_html}</tbody>"
-                "</table>"
-            )
-            subject = f"Job Alert: {len(rows)} jobs, {now_ist:%d %b %I:%M %p} IST"
+        if verified_rows is None and verification_required_rows is None:
+            v_rows = list(rows)
+            d_rows: list[list[str]] = []
         else:
-            html_content = "<p>No jobs met the 7-day freshness rule in this run.</p>"
+            v_rows = list(verified_rows or [])
+            d_rows = list(verification_required_rows or [])
+        total = len(v_rows) + len(d_rows)
+
+        if total:
+            sections: list[str] = []
+            if v_rows:
+                sections.append(self._render_html_table("Verified Jobs (Last 24 Hours)", v_rows))
+            if d_rows:
+                sections.append(self._render_html_table("Date Verification Required", d_rows))
+            html_content = "".join(sections)
+            subject = (
+                f"Job Alert: {total} jobs ({len(v_rows)} verified, "
+                f"{len(d_rows)} date check), {now_ist:%d %b %I:%M %p} IST"
+            )
+        else:
+            html_content = "<p>No qualifying Bangalore/India-Remote jobs were found in the last 24 hours.</p>"
             subject = f"Job Alert: No qualifying jobs, {now_ist:%d %b %I:%M %p} IST"
 
         payload: dict[str, Any] = {
@@ -417,9 +480,14 @@ class BrevoClient:
             "htmlContent": html_content,
         }
 
-        if rows:
+        if total:
             encoded_xlsm = base64.b64encode(
-                self.build_xlsm_bytes(rows, template_path=template_path)
+                self.build_xlsm_bytes(
+                    rows,
+                    template_path=template_path,
+                    verified_rows=v_rows,
+                    verification_required_rows=d_rows,
+                )
             ).decode("ascii")
             payload["attachment"] = [
                 {
@@ -435,6 +503,8 @@ class BrevoClient:
         rows: list[list[str]],
         now: datetime,
         template_path: str | Path = "companies.xlsm",
+        verified_rows: Optional[list[list[str]]] = None,
+        verification_required_rows: Optional[list[list[str]]] = None,
     ) -> None:
         """Send the job alert email via Brevo API v3."""
         sender_email = (os.getenv("SENDER_EMAIL") or os.getenv("SMTP_USER") or "").strip()
@@ -452,6 +522,8 @@ class BrevoClient:
             sender_email,
             to_email,
             template_path=template_path,
+            verified_rows=verified_rows,
+            verification_required_rows=verification_required_rows,
         )
         resp = self._session.post(
             self.SEND_URL,

@@ -21,7 +21,7 @@ from job_alert.clients import (
     TavilyClient,
 )
 from job_alert.config import IST, Config
-from job_alert.pipeline import load_company_rows, run_pipeline
+from job_alert.pipeline import consolidate_candidates, load_company_rows, run_pipeline
 from job_alert.rules import EMAIL_COLUMNS
 from job_alert.state import StateStore
 
@@ -182,12 +182,20 @@ def test_end_to_end_pipeline_ai_classification_xlsm_macros_and_caching(tmp_path,
             "first_published": (now - timedelta(hours=3)).isoformat(),
         },
         {
-            # Older than 7 days -> skipped BEFORE calling OpenAI!
+            # Older than 24h (36h ago) -> excluded under strict 24h rule!
             "title": "Power BI Developer",
             "location": {"name": "Bangalore"},
             "content": "<p>Power BI</p>",
             "absolute_url": "https://boards.greenhouse.io/alphaco/jobs/4",
-            "first_published": "2026-12-01",
+            "first_published": (now - timedelta(hours=36)).isoformat(),
+        },
+        {
+            # Non-Bangalore Indian city -> skipped BEFORE OpenAI under strict Bangalore/Remote!
+            "title": "Tableau Developer",
+            "location": {"name": "Hyderabad, India"},
+            "content": "<p>Tableau</p>",
+            "absolute_url": "https://boards.greenhouse.io/alphaco/jobs/5",
+            "first_published": (now - timedelta(hours=2)).isoformat(),
         },
     ]
 
@@ -227,11 +235,25 @@ def test_end_to_end_pipeline_ai_classification_xlsm_macros_and_caching(tmp_path,
 
     tavily_session = MockTavilySession(
         {
+            ("Data Solutions Consultant", "linkedin.com"): [
+                {
+                    "url": "https://www.linkedin.com/jobs/view/1001",
+                    "title": "Data Solutions Consultant",
+                    "content": "Bengaluru Power BI",
+                }
+            ],
+            ("Data Solutions Consultant", "naukri.com"): [
+                {
+                    "url": "https://www.naukri.com/job-listings-data-solutions-consultant-alphaco-1001",
+                    "title": "Data Solutions Consultant",
+                    "content": "Bengaluru Power BI",
+                }
+            ],
             ("NoEmailCo careers job opening", "linkedin.com/jobs/view"): [
                 {
                     "url": "https://www.linkedin.com/jobs/view/5555",
-                    "title": "NoEmailCo hiring Azure Data Platform Engineer in Hyderabad - LinkedIn",
-                    "content": "Microsoft Fabric, ADF, PySpark pipelines, 6+ years.",
+                    "title": "NoEmailCo hiring Azure Data Platform Engineer Remote India - LinkedIn",
+                    "content": "Microsoft Fabric, ADF, PySpark pipelines, Remote India, 6+ years.",
                     "published_date": None,
                 }
             ],
@@ -267,18 +289,23 @@ def test_end_to_end_pipeline_ai_classification_xlsm_macros_and_caching(tmp_path,
                 "work_mode": "Remote",
                 "reason": "Snowflake, dbt, and Fabric analytics engineering.",
             },
-            "Azure Data Platform Engineer": {
+            "Azure Data Platform Engineer Remote India": {
                 "include": True,
                 "priority": "Priority 3",
                 "relevance_score": 70,
                 "experience_level": "6+ years",
-                "location_clean": "Hyderabad",
-                "work_mode": "Not Specified",
+                "location_clean": "Remote - India",
+                "work_mode": "Remote",
                 "reason": "Microsoft Fabric and PySpark data engineering.",
             },
         }
     )
     brevo_session = MockBrevoSession()
+    matcher_client = MockOpenAIMatcherClient(
+        {
+            "=Data Solutions Consultant <script>alert(1)</script>": "https://www.linkedin.com/jobs/view/1001"
+        }
+    )
 
     store = StateStore(state_path)
     cfg = Config(
@@ -296,7 +323,7 @@ def test_end_to_end_pipeline_ai_classification_xlsm_macros_and_caching(tmp_path,
         state_store=store,
         http_client=HttpClient(session=http_session),
         tavily_client=TavilyClient(budget=15, state_store=store, session=tavily_session),
-        matcher=OpenAIMatcher(model="gpt-6-luna", client=MockOpenAIMatcherClient({})),
+        matcher=OpenAIMatcher(model="gpt-6-luna", client=matcher_client),
         brevo_client=BrevoClient(session=brevo_session),
         classifier=OpenAIJobClassifier(model="gpt-6-luna", client=classifier_client),
         logger=logs.append,
@@ -304,49 +331,60 @@ def test_end_to_end_pipeline_ai_classification_xlsm_macros_and_caching(tmp_path,
     )
 
     assert res["sent"] is True
+    assert len(res["verified_rows"]) == 1
+    assert len(res["verification_required_rows"]) == 2
     assert len(res["rows"]) == 3
-    # Non-India London job and >7d job were skipped BEFORE OpenAI classification
+    # Non-India London, non-Bangalore Hyderabad, and >24h job skipped BEFORE OpenAI
     assert "BI Engineer" not in classifier_client.classified_titles
+    assert "Tableau Developer" not in classifier_client.classified_titles
     assert "Power BI Developer" not in classifier_client.classified_titles
 
-    # Ranked Priority 1 (92/100) -> Priority 2 (80/100) -> Priority 3 (70/100)
-    assert [r[5] for r in res["rows"]] == [
-        "Priority 1 (92/100)",
+    # Verified Jobs (1 row) -> Priority 1
+    assert res["verified_rows"][0][5] == "Priority 1 (92/100)"
+    assert res["verified_rows"][0][7] == "Website, LinkedIn"
+    assert res["verified_rows"][0][10] == "Yes"
+
+    # Date Verification Required (2 rows) -> Priority 2 + Priority 3
+    assert [r[5] for r in res["verification_required_rows"]] == [
         "Priority 2 (80/100)",
         "Priority 3 (70/100)",
     ]
-    assert [r[6] for r in res["rows"]] == [
-        "=Data Solutions Consultant <script>alert(1)</script> [7+ years]",
-        "Cloud Analytics Specialist [6-8 years]",
-        "Azure Data Platform Engineer [6+ years]",
-    ]
-    assert [r[8] for r in res["rows"]] == [
-        "Bengaluru (Hybrid)",
-        "Remote - India",
-        "Hyderabad",
-    ]
-    assert res["rows"][2][11] == "Not publicly listed"
+    assert res["verification_required_rows"][1][11] == "Not publicly listed"
 
     joined_logs = "\n".join(logs)
     assert "non-India location (London, United Kingdom)" in joined_logs
+    assert "non-Bangalore/non-Remote (Hyderabad, India)" in joined_logs
+    assert "older than 24 hours" in joined_logs
     assert "AI score 15/100" in joined_logs
     assert "super-secret" not in joined_logs
     assert "super-secret" not in state_path.read_text(encoding="utf-8")
 
-    # Verify Brevo attaches populated macro-enabled companies.xlsm with VBA preserved
+    # Verify Brevo attaches macro-enabled companies.xlsm with all 3 worksheets + VBA
     payload = brevo_session.payloads[0]
+    assert "Verified Jobs (Last 24 Hours)" in payload["htmlContent"]
+    assert "Date Verification Required" in payload["htmlContent"]
     assert "<script>" not in payload["htmlContent"]
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in payload["htmlContent"]
     xlsm_bytes = base64.b64decode(payload["attachment"][0]["content"])
     with zipfile.ZipFile(io.BytesIO(xlsm_bytes)) as zout:
         assert "xl/vbaProject.bin" in zout.namelist()
     wb_out = openpyxl.load_workbook(io.BytesIO(xlsm_bytes), keep_vba=True)
-    ws_out = wb_out["companies"]
-    out_rows = [[c.value for c in r] for r in ws_out.iter_rows()]
+    assert "companies" in wb_out.sheetnames
+    assert "Verified Jobs" in wb_out.sheetnames
+    assert "Date Verification Required" in wb_out.sheetnames
+
+    verified_sheet_rows = [[c.value for c in r] for r in wb_out["Verified Jobs"].iter_rows()]
+    date_req_sheet_rows = [[c.value for c in r] for r in wb_out["Date Verification Required"].iter_rows()]
+    companies_sheet_rows = [[c.value for c in r] for r in wb_out["companies"].iter_rows()]
     wb_out.close()
-    assert out_rows[0] == EMAIL_COLUMNS
-    assert len(out_rows) == 4  # 1 header + 3 jobs
-    assert str(out_rows[1][6]).startswith("'=")
+
+    assert verified_sheet_rows[0] == EMAIL_COLUMNS
+    assert date_req_sheet_rows[0] == EMAIL_COLUMNS
+    assert companies_sheet_rows[0] == EMAIL_COLUMNS
+    assert len(verified_sheet_rows) == 2      # 1 header + 1 verified
+    assert len(date_req_sheet_rows) == 3      # 1 header + 2 date verification required
+    assert len(companies_sheet_rows) == 4     # 1 header + 3 total
+    assert str(verified_sheet_rows[1][6]).startswith("'=")
 
     # Second run with FORCE=True reuses cached OpenAI classifications (0 new OpenAI calls)
     classifier_client.classified_titles.clear()
@@ -409,8 +447,75 @@ def test_empty_qualifying_jobs_sends_short_no_jobs_email(tmp_path, monkeypatch) 
     assert res["sent"] is True
     assert res["rows"] == []
     payload = brevo_session.payloads[0]
-    assert "No jobs met the 7-day freshness rule" in payload["htmlContent"]
+    assert "No qualifying Bangalore/India-Remote jobs" in payload["htmlContent"]
     assert "attachment" not in payload
+
+
+def test_consolidate_candidates_merges_website_linkedin_and_naukri() -> None:
+    now = datetime(2026, 12, 17, 10, 0, tzinfo=IST)
+    items = [
+        (
+            "AlphaCo",
+            {"website": "https://alphaco.in", "official_email": "info@alphaco.in"},
+            {
+                "title": "Senior BI Engineer",
+                "url": "https://alphaco.in/jobs/1",
+                "website_url": "https://alphaco.in/jobs/1",
+                "linkedin_url": "",
+                "naukri_url": "",
+                "is_website_job": True,
+                "posted": now - timedelta(days=1),
+                "freshness_bucket": "date_verification_required",
+                "ai_priority": "Priority 1",
+                "ai_score": 85,
+                "strict_location": "Bangalore",
+            },
+        ),
+        (
+            "AlphaCo",
+            {"website": "https://alphaco.in", "hr_email": "hr@alphaco.in"},
+            {
+                "title": "Sr. BI Engineer",
+                "url": "https://www.linkedin.com/jobs/view/123",
+                "website_url": "",
+                "linkedin_url": "https://www.linkedin.com/jobs/view/123",
+                "naukri_url": "",
+                "is_website_job": False,
+                "posted": now - timedelta(hours=2),
+                "freshness_bucket": "verified",
+                "ai_priority": "Priority 1",
+                "ai_score": 90,
+                "strict_location": "Bangalore",
+            },
+        ),
+        (
+            "AlphaCo",
+            {"website": "https://alphaco.in"},
+            {
+                "title": "Senior BI Engineer",
+                "url": "https://www.naukri.com/job-listings-sr-bi-123",
+                "website_url": "",
+                "linkedin_url": "",
+                "naukri_url": "https://www.naukri.com/job-listings-sr-bi-123",
+                "is_website_job": False,
+                "posted": now - timedelta(hours=4),
+                "freshness_bucket": "verified",
+                "ai_priority": "Priority 1",
+                "ai_score": 88,
+                "strict_location": "Bangalore",
+            },
+        ),
+    ]
+    merged = consolidate_candidates(items)
+    assert len(merged) == 1
+    _, prof, job = merged[0]
+    assert prof["official_email"] == "info@alphaco.in"
+    assert prof["hr_email"] == "hr@alphaco.in"
+    assert job["website_url"] == "https://alphaco.in/jobs/1"
+    assert job["linkedin_url"] == "https://www.linkedin.com/jobs/view/123"
+    assert job["naukri_url"] == "https://www.naukri.com/job-listings-sr-bi-123"
+    assert job["freshness_bucket"] == "verified"
+    assert job["ai_score"] == 90
 
 
 def test_workspace_companies_xlsm_loads_all_150_companies_and_preserves_vba() -> None:

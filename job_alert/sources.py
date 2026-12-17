@@ -705,6 +705,7 @@ def confirm_external_listing(
     tavily_client: TavilyClient,
     matcher: OpenAIMatcher,
     now: datetime,
+    find_all_boards: bool = False,
 ) -> tuple[dict[str, str], Optional[str]]:
     """Confirm an official job on LinkedIn or Naukri via Tavily + OpenAI matcher."""
     job_url = official_job["url"]
@@ -720,6 +721,9 @@ def confirm_external_listing(
         query = f"{company_name} {official_job['title']} {official_job['location_label']} job"
         results = tavily_client.search(query, now, domains=[domain])
         if results is None:
+            if links:
+                state_store.set_match(job_url, links, now)
+                return links, None
             return links, "Tavily budget exhausted"
 
         candidates = [
@@ -737,7 +741,8 @@ def confirm_external_listing(
             picked = matcher.pick_matching_url(company_name, official_job, candidates)
             if picked:
                 links[source] = picked
-                break
+                if not find_all_boards:
+                    break
 
     state_store.set_match(job_url, links, now)
     if not links:
@@ -783,14 +788,15 @@ def search_board_fallback_jobs(
     company_name: str,
     tavily_client: TavilyClient,
     now: datetime,
+    time_range: str = "week",
 ) -> list[dict[str, Any]]:
-    """Fallback: search LinkedIn/Naukri via Tavily (time_range='week') with clean natural query."""
+    """Fallback: search LinkedIn/Naukri via Tavily with clean natural query."""
     query = f"{company_name} careers job opening"
     results = tavily_client.search(
         query,
         now,
         domains=["linkedin.com/jobs/view", "naukri.com"],
-        time_range="week",
+        time_range=time_range,
     )
     if not results:
         return []
