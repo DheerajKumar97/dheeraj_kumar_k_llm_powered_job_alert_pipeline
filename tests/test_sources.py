@@ -595,3 +595,70 @@ class TestConfirmationAndOpenAIMatcher:
             http,
         )
         assert "Microsoft Fabric Lakehouse" in wd_desc
+
+    def test_brevo_client_logs_acceptance_delivery_retries_soft_bounce_and_fails_on_bounce(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        now = datetime(2026, 12, 17, 9, 0, tzinfo=IST)
+        monkeypatch.setenv("SENDER_EMAIL", "interviewvault.2026@gmail.com")
+        monkeypatch.setenv("TO_EMAIL", "dheeraj8428@gmail.com")
+        monkeypatch.setenv("BREVO_API_KEY", "secret-brevo-value")
+
+        class FakeDeliverySession:
+            def __init__(self, events_seq: list[list[dict]], post_ok: bool = True):
+                self.events_seq = list(events_seq)
+                self.post_ok = post_ok
+                self.post_count = 0
+
+            def post(self, url: str, json=None, **kwargs):
+                self.post_count += 1
+                if not self.post_ok:
+                    return FakeResponse(url, text='{"message":"unauthorized"}', ok=False, status_code=401)
+                return FakeResponse(url, json_data={"messageId": f"<msg-{self.post_count}>"}, status_code=201)
+
+            def get(self, url: str, **kwargs):
+                evs = self.events_seq.pop(0) if self.events_seq else []
+                return FakeResponse(url, json_data={"events": evs})
+
+        # Case 1: Soft bounce on attempt 1 -> automatic retry -> delivered!
+        logs_retry: list[str] = []
+        sess_retry = FakeDeliverySession(
+            events_seq=[
+                [{"event": "softBounces", "reason": "550-5.7.26 DMARC transient"}],
+                [{"event": "delivered"}],
+            ]
+        )
+        res = BrevoClient(session=sess_retry).send(
+            [], now, logger=logs_retry.append, delivery_wait_seconds=0
+        )
+        assert res["delivery_status"] == "delivered"
+        assert sess_retry.post_count == 2
+        joined = "\n".join(logs_retry)
+        assert "EMAIL_SEND_START" in joined
+        assert "EMAIL_ACCEPTED" in joined
+        assert "EMAIL_SOFT_BOUNCE_RETRY" in joined
+        assert "EMAIL_DELIVERED" in joined
+        assert "secret-brevo-value" not in joined
+
+        # Case 2: Persistent soft bounce fails visibly (raises RuntimeError)
+        sess_fail = FakeDeliverySession(
+            events_seq=[
+                [{"event": "softBounces", "reason": "550 DMARC reject"}],
+                [{"event": "softBounces", "reason": "550 DMARC reject"}],
+            ]
+        )
+        logs_fail: list[str] = []
+        with pytest.raises(RuntimeError, match="softBounces"):
+            BrevoClient(session=sess_fail).send(
+                [], now, logger=logs_fail.append, delivery_wait_seconds=0
+            )
+        assert "EMAIL_DELIVERY_FAILED" in "\n".join(logs_fail)
+
+        # Case 3: HTTP 401 logs EMAIL_HTTP_ERROR and raises without exposing key
+        logs_401: list[str] = []
+        with pytest.raises(RuntimeError, match="HTTP 401"):
+            BrevoClient(session=FakeDeliverySession([], post_ok=False)).send(
+                [], now, logger=logs_401.append, delivery_wait_seconds=0
+            )
+        assert "EMAIL_HTTP_ERROR: status=401" in "\n".join(logs_401)
+        assert "secret-brevo-value" not in "\n".join(logs_401)

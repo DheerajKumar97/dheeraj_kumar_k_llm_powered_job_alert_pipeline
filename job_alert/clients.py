@@ -10,7 +10,9 @@ import io
 import json
 import os
 from pathlib import Path
-from typing import Any, Optional
+import re
+import time
+from typing import Any, Callable, Optional
 
 from openai import OpenAI
 import openpyxl
@@ -349,7 +351,9 @@ class BrevoClient:
     """Brevo transactional email API v3 client for sending HTML + macro-enabled XLSM alerts."""
 
     SEND_URL = "https://api.brevo.com/v3/smtp/email"
+    EVENTS_URL = "https://api.brevo.com/v3/smtp/statistics/events"
     DEFAULT_TO_EMAIL = "dheeraj8428@gmail.com"
+    _BASIC_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
     def __init__(self, session: Optional[Any] = None) -> None:
         self._session = session or requests
@@ -498,6 +502,55 @@ class BrevoClient:
 
         return payload
 
+    @staticmethod
+    def _mask_email(addr: str) -> str:
+        local, sep, domain = addr.partition("@")
+        if not sep:
+            return "***"
+        prefix = local[:2] if len(local) >= 2 else local[:1]
+        return f"{prefix}***@{domain}"
+
+    @classmethod
+    def _validate_email(cls, addr: str, label: str) -> None:
+        if not addr or not cls._BASIC_EMAIL_RE.match(addr):
+            raise ValueError(f"Invalid {label} email address format.")
+
+    def check_delivery_status(
+        self,
+        message_id: str,
+        api_key: str,
+        wait_seconds: float = 3.0,
+    ) -> tuple[str, str]:
+        """Query Brevo SMTP event logs to distinguish API acceptance from delivery."""
+        if not message_id or not hasattr(self._session, "get"):
+            return "unknown", "delivery status check unavailable"
+        if wait_seconds > 0:
+            time.sleep(wait_seconds)
+        try:
+            resp = self._session.get(
+                self.EVENTS_URL,
+                params={"messageId": message_id, "limit": 5},
+                headers={"api-key": api_key, "accept": "application/json"},
+                timeout=15,
+            )
+            if not resp.ok:
+                return "unknown", f"events API HTTP {resp.status_code}"
+            events = (resp.json() or {}).get("events", [])
+            if not isinstance(events, list):
+                return "unknown", "unexpected events response"
+            event_names = [str(ev.get("event") or "") for ev in events if isinstance(ev, dict)]
+            if "delivered" in event_names:
+                return "delivered", ""
+            for ev in events:
+                if not isinstance(ev, dict):
+                    continue
+                ev_name = str(ev.get("event") or "")
+                if ev_name in {"hardBounces", "softBounces", "blocked", "invalid", "error"}:
+                    return ev_name, str(ev.get("reason") or "")
+            return "queued", "accepted by Brevo; delivery still pending"
+        except (requests.RequestException, ValueError, TypeError) as exc:
+            return "unknown", f"events check failed ({type(exc).__name__})"
+
     def send(
         self,
         rows: list[list[str]],
@@ -505,8 +558,11 @@ class BrevoClient:
         template_path: str | Path = "companies.xlsm",
         verified_rows: Optional[list[list[str]]] = None,
         verification_required_rows: Optional[list[list[str]]] = None,
-    ) -> None:
-        """Send the job alert email via Brevo API v3."""
+        logger: Callable[[str], None] = print,
+        verify_delivery: bool = True,
+        delivery_wait_seconds: float = 3.0,
+    ) -> dict[str, Any]:
+        """Send the job alert email via Brevo API v3 with diagnostic logging and delivery check."""
         sender_email = (os.getenv("SENDER_EMAIL") or os.getenv("SMTP_USER") or "").strip()
         to_email = (os.getenv("TO_EMAIL") or self.DEFAULT_TO_EMAIL).strip()
         api_key = (os.getenv("BREVO_API_KEY") or "").strip()
@@ -515,6 +571,8 @@ class BrevoClient:
             raise ValueError("Missing sender email: set SENDER_EMAIL or SMTP_USER.")
         if not api_key:
             raise ValueError("Missing Brevo API key: set BREVO_API_KEY.")
+        self._validate_email(sender_email, "sender")
+        self._validate_email(to_email, "recipient")
 
         payload = self.build_email_payload(
             rows,
@@ -525,14 +583,92 @@ class BrevoClient:
             verified_rows=verified_rows,
             verification_required_rows=verification_required_rows,
         )
-        resp = self._session.post(
-            self.SEND_URL,
-            json=payload,
-            timeout=30,
-            headers={
-                "api-key": api_key,
-                "accept": "application/json",
-                "content-type": "application/json",
-            },
+        has_attachment = bool(payload.get("attachment"))
+        total_rows = (
+            len(verified_rows or []) + len(verification_required_rows or [])
+            if (verified_rows is not None or verification_required_rows is not None)
+            else len(rows)
         )
-        resp.raise_for_status()
+        logger(
+            f"EMAIL_SEND_START: sender={self._mask_email(sender_email)} "
+            f"to={self._mask_email(to_email)} rows={total_rows} attachment={has_attachment}"
+        )
+
+        max_attempts = 2 if (verify_delivery and hasattr(self._session, "get")) else 1
+        last_status = "unknown"
+        last_detail = ""
+        message_id = ""
+
+        for attempt in range(1, max_attempts + 1):
+            resp = self._session.post(
+                self.SEND_URL,
+                json=payload,
+                timeout=30,
+                headers={
+                    "api-key": api_key,
+                    "accept": "application/json",
+                    "content-type": "application/json",
+                },
+            )
+            if not resp.ok:
+                err_body = (getattr(resp, "text", "") or "")[:300]
+                logger(f"EMAIL_HTTP_ERROR: status={resp.status_code} body={err_body}")
+                resp.raise_for_status()
+
+            try:
+                resp_json = resp.json() if hasattr(resp, "json") else {}
+            except ValueError:
+                resp_json = {}
+            message_id = str((resp_json or {}).get("messageId") or "")
+            logger(
+                f"EMAIL_ACCEPTED: Brevo API accepted request "
+                f"(status={resp.status_code}, messageId={message_id})"
+            )
+
+            if not (verify_delivery and message_id and hasattr(self._session, "get")):
+                return {
+                    "accepted": True,
+                    "delivery_status": "accepted_unverified",
+                    "message_id": message_id,
+                }
+
+            last_status, last_detail = self.check_delivery_status(
+                message_id, api_key, wait_seconds=delivery_wait_seconds
+            )
+            if last_status == "delivered":
+                logger(f"EMAIL_DELIVERED: Brevo confirmed delivery (messageId={message_id})")
+                return {
+                    "accepted": True,
+                    "delivery_status": "delivered",
+                    "message_id": message_id,
+                }
+            if last_status == "softBounces" and attempt < max_attempts:
+                logger(
+                    f"EMAIL_SOFT_BOUNCE_RETRY: messageId={message_id} "
+                    f"reason={last_detail}"
+                )
+                continue
+            if last_status in {"softBounces", "hardBounces", "blocked", "invalid", "error"}:
+                logger(
+                    f"EMAIL_DELIVERY_FAILED: status={last_status} "
+                    f"messageId={message_id} reason={last_detail}"
+                )
+                raise RuntimeError(
+                    f"Brevo accepted messageId={message_id} but delivery failed "
+                    f"({last_status}): {last_detail}"
+                )
+
+            logger(
+                f"EMAIL_DELIVERY_PENDING: Brevo accepted (messageId={message_id}); "
+                f"delivery status={last_status} ({last_detail})"
+            )
+            return {
+                "accepted": True,
+                "delivery_status": last_status,
+                "message_id": message_id,
+            }
+
+        raise RuntimeError(
+            f"Brevo delivery failed after retry (messageId={message_id}, "
+            f"status={last_status}): {last_detail}"
+        )

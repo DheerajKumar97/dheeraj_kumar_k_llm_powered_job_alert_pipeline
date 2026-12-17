@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import csv
+import os
 from pathlib import Path
+import sys
 from typing import Any, Callable, Optional
 
 import openpyxl
@@ -379,6 +381,35 @@ def _probe_company_worker(
         return name, cached_profile, [], exc
 
 
+def log_runtime_diagnostics(
+    config: Config,
+    slot: str,
+    last_sent: Optional[str],
+    logger: Callable[[str], None],
+) -> None:
+    """Log safe startup environment and secret-presence diagnostics without exposing secrets."""
+    runtime = "GitHub Actions" if os.getenv("GITHUB_ACTIONS") == "true" else "Local"
+    logger(f"ENV_DIAG: runtime={runtime} python={sys.version.split()[0]} cwd={os.getcwd()}")
+    logger(
+        f"ENV_DIAG: companies_path={config.companies_path} "
+        f"(exists={Path(config.companies_path).exists()}) "
+        f"state_path={config.state_path} (exists={Path(config.state_path).exists()})"
+    )
+    logger(
+        "ENV_DIAG: secrets_present "
+        f"openai={bool(os.getenv('OPENAI_API_KEY') or os.getenv('OPEN_API_KEY'))} "
+        f"tavily={bool(os.getenv('TAVILY_API_KEY'))} "
+        f"brevo={bool(os.getenv('BREVO_API_KEY'))} "
+        f"sender={bool(os.getenv('SENDER_EMAIL') or os.getenv('SMTP_USER'))} "
+        f"to_override={bool(os.getenv('TO_EMAIL'))}"
+    )
+    logger(
+        f"ENV_DIAG: slot={slot} last_sent={last_sent} force={config.force} "
+        f"budget={config.tavily_budget} max_age_hours={config.max_age_hours} "
+        f"strict_blr_remote={config.strict_bangalore_remote}"
+    )
+
+
 def run_pipeline(
     config: Config,
     state_store: Optional[StateStore] = None,
@@ -396,6 +427,7 @@ def run_pipeline(
 
     store = state_store or StateStore(config.state_path)
     store.load()
+    log_runtime_diagnostics(config, slot, store.last_sent, logger)
 
     if store.last_sent == slot and not config.force:
         logger(f"Already sent for this slot ({slot})")
@@ -594,12 +626,13 @@ def run_pipeline(
                 verification_required_rows.append(row)
 
         rows = verified_rows + verification_required_rows
-        emailer.send(
+        email_result = emailer.send(
             rows,
             now,
             template_path=config.companies_path,
             verified_rows=verified_rows,
             verification_required_rows=verification_required_rows,
+            logger=logger,
         )
         store.last_sent = slot
         return {
@@ -609,6 +642,7 @@ def run_pipeline(
             "rows": rows,
             "verified_rows": verified_rows,
             "verification_required_rows": verification_required_rows,
+            "email_result": email_result,
         }
     finally:
         store.save(now)

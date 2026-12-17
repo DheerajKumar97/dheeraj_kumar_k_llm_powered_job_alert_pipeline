@@ -56,6 +56,7 @@ jobs:
           OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
           TAVILY_BUDGET: ${{ vars.TAVILY_BUDGET }}
           FORCE: ${{ inputs.force }}
+          PYTHONUNBUFFERED: "1"
 
       - name: Save state cache
         uses: actions/cache/save@v6

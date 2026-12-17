@@ -352,6 +352,8 @@ def test_end_to_end_pipeline_ai_classification_xlsm_macros_and_caching(tmp_path,
     assert res["verification_required_rows"][1][11] == "Not publicly listed"
 
     joined_logs = "\n".join(logs)
+    assert "ENV_DIAG: runtime=" in joined_logs
+    assert "ENV_DIAG: secrets_present openai=True tavily=True brevo=True sender=True to_override=True" in joined_logs
     assert "non-India location (London, United Kingdom)" in joined_logs
     assert "non-Bangalore/non-Remote (Hyderabad, India)" in joined_logs
     assert "older than 24 hours" in joined_logs
