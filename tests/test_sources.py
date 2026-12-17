@@ -9,13 +9,14 @@ from types import SimpleNamespace
 import pytest
 
 import job_alert.clients as clients_mod
-from job_alert.clients import BrevoClient, HttpClient, OpenAIMatcher, TavilyClient
+from job_alert.clients import BrevoClient, HttpClient, OpenAIJobClassifier, OpenAIMatcher, TavilyClient
 from job_alert.config import IST
 from job_alert.sources import (
     confirm_external_listing,
     discover_company_profile,
     extract_emails_from_html,
     extract_schema_org_jobs,
+    fetch_job_description,
     fetch_official_jobs,
     pick_official_website_deterministically,
     search_board_fallback_jobs,
@@ -488,3 +489,109 @@ class TestConfirmationAndOpenAIMatcher:
         assert jobs[0]["source_board"] == "linkedin"
         assert jobs[0]["within_week_hint"] is True
         assert jobs[0]["experience"] == "3-5 years"
+
+    def test_openai_job_classifier_enforces_schema_threshold_and_no_temperature(self) -> None:
+        class FakeClassifierClient:
+            def __init__(self, payload: dict):
+                self.payload = payload
+                self.calls: list[dict] = []
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+            def _create(self, **kwargs):
+                self.calls.append(kwargs)
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(self.payload)))]
+                )
+
+        # Unconventional title classified as Priority 1 from JD
+        client_ok = FakeClassifierClient(
+            {
+                "include": True,
+                "priority": "Priority 1",
+                "relevance_score": 88,
+                "experience_level": "6-8 years",
+                "location_clean": "Bengaluru",
+                "work_mode": "Hybrid",
+                "reason": "Heavy Power BI, DAX, and semantic modelling responsibilities.",
+            }
+        )
+        classifier = OpenAIJobClassifier(model="gpt-6-luna", client=client_ok)
+        res = classifier.classify_job(
+            "Quantiphi",
+            {
+                "title": "Data Solutions Consultant",
+                "location": "Bengaluru",
+                "url": "https://quantiphi.com/jobs/1",
+                "description": "Build Power BI dashboards, DAX measures, and RLS semantic models.",
+            },
+        )
+        assert res["include"] is True
+        assert res["priority"] == "Priority 1"
+        assert res["relevance_score"] == 88
+        assert "temperature" not in client_ok.calls[0]
+        assert client_ok.calls[0]["response_format"]["type"] == "json_schema"
+
+        # Score < 55 must be excluded even if model returned include=True
+        client_low = FakeClassifierClient(
+            {
+                "include": True,
+                "priority": "Priority 3",
+                "relevance_score": 48,
+                "experience_level": "5+ years",
+                "location_clean": "Pune",
+                "work_mode": "Hybrid",
+                "reason": "Mostly DevOps with minor ETL mention.",
+            }
+        )
+        res_low = OpenAIJobClassifier(model="gpt-6-luna", client=client_low).classify_job(
+            "Endava", {"title": "DevOps Engineer", "location": "Pune", "url": "https://endava.com/1"}
+        )
+        assert res_low["include"] is False
+
+    def test_fetch_job_description_reads_smartrecruiters_and_workday_details(self) -> None:
+        http = HttpClient(
+            session=FakeHttpSession(
+                {
+                    "https://api.smartrecruiters.com/v1/companies/Co/postings/1": FakeResponse(
+                        "https://api.smartrecruiters.com/v1/companies/Co/postings/1",
+                        json_data={
+                            "jobAd": {
+                                "sections": {
+                                    "jobDescription": {
+                                        "title": "Job Description",
+                                        "text": "<p>Build Power BI semantic models and DAX reports.</p>",
+                                    }
+                                }
+                            }
+                        },
+                    ),
+                    "https://co.wd5.myworkdayjobs.com/wday/cxs/co/Site/job/1": FakeResponse(
+                        "https://co.wd5.myworkdayjobs.com/wday/cxs/co/Site/job/1",
+                        json_data={
+                            "jobPostingInfo": {
+                                "jobDescription": "<p>Snowflake, dbt, and Microsoft Fabric Lakehouse.</p>"
+                            }
+                        },
+                    ),
+                }
+            )
+        )
+        sr_desc = fetch_job_description(
+            {
+                "description": "",
+                "detail_url": "https://api.smartrecruiters.com/v1/companies/Co/postings/1",
+                "detail_kind": "smartrecruiters",
+            },
+            http,
+        )
+        assert "Power BI semantic models" in sr_desc
+
+        wd_desc = fetch_job_description(
+            {
+                "description": "",
+                "detail_url": "https://co.wd5.myworkdayjobs.com/wday/cxs/co/Site/job/1",
+                "detail_kind": "workday",
+            },
+            http,
+        )
+        assert "Microsoft Fabric Lakehouse" in wd_desc

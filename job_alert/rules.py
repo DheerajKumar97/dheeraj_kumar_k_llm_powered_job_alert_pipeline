@@ -40,6 +40,7 @@ PRIORITY_ROLES: dict[int, tuple[str, ...]] = {
         "BI Analyst",
         "Senior BI Analyst",
         "Senior BI Engineer",
+        "Data Analytics Engineer"
     ),
     2: (
         "Senior Analytics Engineer",
@@ -433,6 +434,52 @@ def sort_jobs_by_priority_and_date(
 ) -> list[T]:
     """Sort items by role priority ascending (1 -> 2 -> 3), then newest-first."""
     return sorted(items, key=lambda item: (priority_fn(item), -posted_fn(item).timestamp()))
+
+
+_INDIA_LOCATION_RE = re.compile(
+    r"\b(?:india|bengaluru|bangalore|hyderabad|chennai|pune|mumbai|gurgaon|gurugram|"
+    r"noida|delhi|ncr|kolkata|ahmedabad|kochi|coimbatore|jaipur|indore|chandigarh|"
+    r"trivandrum|thiruvananthapuram|bhubaneswar|nagpur|vadodara|mysore|mysuru)\b",
+    re.I,
+)
+_FOREIGN_LOCATION_RE = re.compile(
+    r"\b(?:london|uk|united\s+kingdom|stockholm|sweden|paris|france|berlin|munich|"
+    r"frankfurt|germany|singapore|usa|united\s+states|new\s+york|california|texas|"
+    r"seattle|san\s+francisco|austin|chicago|boston|canada|toronto|vancouver|"
+    r"australia|sydney|melbourne|poland|warsaw|krakow|romania|bucharest|spain|"
+    r"madrid|barcelona|netherlands|amsterdam|ireland|dublin|brazil|sao\s+paulo|"
+    r"mexico|argentina|buenos\s+aires|colombia|bogota|medellin|chile|santiago|"
+    r"japan|tokyo|china|dubai|uae|switzerland|zurich|austria|vienna|belgium|"
+    r"italy|milan|portugal|lisbon|czech|prague|hungary|budapest|bulgaria|sofia|"
+    r"serbia|belgrade|moldova|uruguay|costa\s+rica|vietnam|philippines|manila|"
+    r"malaysia|kuala\s+lumpur|us|gb|se|de|fr|pl|ro|es|nl|au|sg|ca|br|mx|ar|co)\b",
+    re.I,
+)
+
+
+def is_obviously_non_india_location(location: Optional[str]) -> bool:
+    """Return True only when location clearly names a foreign country/city without India."""
+    if not location or not location.strip():
+        return False
+    loc = location.strip()
+    low = loc.lower()
+    if low in ("not specified", "remote", "anywhere", "global", "worldwide"):
+        return False
+    if re.search(r"\b\d+\s+locations?\b", low):
+        return False
+    if _INDIA_LOCATION_RE.search(low):
+        return False
+    return bool(_FOREIGN_LOCATION_RE.search(low))
+
+
+def priority_label_to_rank(label: Optional[str]) -> int:
+    """Convert priority label string into numeric sort rank (1 < 2 < 3 < 99)."""
+    mapping = {
+        "Priority 1": 1,
+        "Priority 2": 2,
+        "Priority 3": 3,
+    }
+    return mapping.get((label or "").strip(), 99)
 
 
 def sanitize_csv_cell(value: object) -> str:

@@ -209,6 +209,61 @@ def _direct_website_probe(company_name: str, http_client: HttpClient) -> Optiona
     return None
 
 
+def merge_profile_row(cached_profile: dict[str, str], row: dict[str, str]) -> dict[str, str]:
+    """Merge CSV/Excel row overrides onto a copy of cached_profile."""
+    profile = dict(cached_profile)
+    for key, val in row.items():
+        if val and val.strip():
+            cleaned = val.strip()
+            if key in ("website", "careers"):
+                cleaned = normalize_url(cleaned)
+            elif key in ("official_email", "hr_email"):
+                cleaned = cleaned.lower()
+            profile[key] = cleaned
+    return profile
+
+
+def probe_company_metadata_http(profile: dict[str, str], http_client: HttpClient) -> dict[str, str]:
+    """Probe company homepage/careers/contact over HTTP without touching StateStore or Tavily."""
+    updated = dict(profile)
+    name = (updated.get("company_name") or "").strip()
+    if not updated.get("website") and name:
+        website = _direct_website_probe(name, http_client)
+        if website:
+            updated["website"] = website
+
+    if updated.get("website") and not updated.get("probed") and (
+        not updated.get("careers") or not updated.get("official_email")
+    ):
+        parsed_site = urlparse(updated["website"])
+        domain = parsed_site.netloc.lower().removeprefix("www.")
+        probe_paths = ("", "/careers", "/contact")
+        urls = [urljoin(updated["website"].rstrip("/") + "/", p.lstrip("/")) for p in probe_paths]
+
+        emails: set[str] = set()
+        for url in urls:
+            resp = http_client.get(url)
+            if not resp:
+                continue
+            emails |= extract_emails_from_html(resp.text, domain)
+            soup = BeautifulSoup(resp.text, "html.parser")
+            if not updated.get("careers"):
+                candidate_careers = _pick_best_careers_link(soup, resp.url, domain)
+                if candidate_careers:
+                    updated["careers"] = candidate_careers
+                elif url.rstrip("/").endswith(("/careers", "/jobs")):
+                    updated["careers"] = resp.url
+
+        hr_emails = sorted(e for e in emails if _HR_LOCAL_RE.match(e.split("@", 1)[0]))
+        general_emails = sorted(e for e in emails if _GENERAL_LOCAL_RE.match(e.split("@", 1)[0]))
+        if not updated.get("hr_email") and hr_emails:
+            updated["hr_email"] = hr_emails[0]
+        if not updated.get("official_email") and emails:
+            updated["official_email"] = (general_emails or hr_emails or sorted(emails))[0]
+        updated["probed"] = "1"
+    return updated
+
+
 def discover_company_profile(
     row: dict[str, str],
     state_store: StateStore,
@@ -221,54 +276,18 @@ def discover_company_profile(
     if not name:
         return None
 
-    profile = state_store.get_company(name)
-    for key, val in row.items():
-        if val and val.strip():
-            cleaned = val.strip()
-            if key in ("website", "careers"):
-                cleaned = normalize_url(cleaned)
-            elif key in ("official_email", "hr_email"):
-                cleaned = cleaned.lower()
-            profile[key] = cleaned
+    profile = merge_profile_row(state_store.get_company(name), row)
+    profile = probe_company_metadata_http(profile, http_client)
 
     if not profile.get("website"):
-        website = _direct_website_probe(name, http_client)
-        if not website:
-            results = tavily_client.search(f"{name} official website", now)
-            if not results:
-                return None
-            website = pick_official_website_deterministically(name, results)
+        results = tavily_client.search(f"{name} official website", now)
+        if not results:
+            return None
+        website = pick_official_website_deterministically(name, results)
         if not website:
             return None
         profile["website"] = website
-
-    if not profile.get("probed") and (not profile.get("careers") or not profile.get("official_email")):
-        parsed_site = urlparse(profile["website"])
-        domain = parsed_site.netloc.lower().removeprefix("www.")
-        probe_paths = ("", "/careers", "/contact")
-        urls = [urljoin(profile["website"].rstrip("/") + "/", p.lstrip("/")) for p in probe_paths]
-
-        emails: set[str] = set()
-        for url in urls:
-            resp = http_client.get(url)
-            if not resp:
-                continue
-            emails |= extract_emails_from_html(resp.text, domain)
-            soup = BeautifulSoup(resp.text, "html.parser")
-            if not profile.get("careers"):
-                candidate_careers = _pick_best_careers_link(soup, resp.url, domain)
-                if candidate_careers:
-                    profile["careers"] = candidate_careers
-                elif url.rstrip("/").endswith(("/careers", "/jobs")):
-                    profile["careers"] = resp.url
-
-        hr_emails = sorted(e for e in emails if _HR_LOCAL_RE.match(e.split("@", 1)[0]))
-        general_emails = sorted(e for e in emails if _GENERAL_LOCAL_RE.match(e.split("@", 1)[0]))
-        if not profile.get("hr_email") and hr_emails:
-            profile["hr_email"] = hr_emails[0]
-        if not profile.get("official_email") and emails:
-            profile["official_email"] = (general_emails or hr_emails or sorted(emails))[0]
-        profile["probed"] = "1"
+        profile = probe_company_metadata_http(profile, http_client)
 
     state_store.set_company(name, profile)
     return profile
@@ -329,6 +348,54 @@ def _extract_schema_location(posting: dict[str, Any]) -> str:
     return ", ".join(dict.fromkeys(parts))
 
 
+def _clean_description_text(raw_text: str, max_chars: int = 4500) -> str:
+    """Convert raw HTML or plain text into clean whitespace-normalized plain text."""
+    if not raw_text:
+        return ""
+    if "<" in raw_text and ">" in raw_text:
+        text = BeautifulSoup(raw_text, "html.parser").get_text(" ", strip=True)
+    else:
+        text = " ".join(raw_text.split())
+    return text[:max_chars]
+
+
+def fetch_job_description(job: dict[str, Any], http_client: HttpClient) -> str:
+    """Return clean plain-text job description, fetching Workday/SmartRecruiters detail if needed."""
+    existing = _clean_description_text(str(job.get("description") or ""))
+    if len(existing) >= 80:
+        return existing
+
+    detail_url = (job.get("detail_url") or "").strip()
+    detail_kind = (job.get("detail_kind") or "").strip()
+    if detail_url:
+        resp = http_client.get(detail_url)
+        if resp:
+            try:
+                data = resp.json()
+            except ValueError:
+                data = None
+            if isinstance(data, dict):
+                if detail_kind == "smartrecruiters":
+                    sections = ((data.get("jobAd") or {}).get("sections") or {})
+                    parts = []
+                    for sec in sections.values():
+                        if isinstance(sec, dict):
+                            title = sec.get("title") or ""
+                            body = sec.get("text") or ""
+                            if title or body:
+                                parts.append(f"{title} {body}".strip())
+                    cleaned = _clean_description_text(" ".join(parts))
+                    if cleaned:
+                        return cleaned
+                elif detail_kind == "workday":
+                    info = data.get("jobPostingInfo") or {}
+                    desc = info.get("jobDescription") or ""
+                    cleaned = _clean_description_text(desc)
+                    if cleaned:
+                        return cleaned
+    return existing
+
+
 def extract_schema_org_jobs(html_text: str, page_url: str) -> list[dict[str, Any]]:
     """Parse schema.org JobPosting JSON-LD blocks from an HTML page."""
     soup = BeautifulSoup(html_text, "html.parser")
@@ -355,6 +422,7 @@ def extract_schema_org_jobs(html_text: str, page_url: str) -> list[dict[str, Any
                     "url": url,
                     "posted": posting.get("datePosted"),
                     "experience": extract_experience_level(title, description, exp_reqs),
+                    "description": _clean_description_text(description),
                 }
             )
     return jobs
@@ -382,6 +450,7 @@ def _fetch_ats_board(
                 "url": j.get("absolute_url", ""),
                 "posted": j.get("first_published"),
                 "experience": extract_experience_level(j.get("title", ""), j.get("content") or ""),
+                "description": _clean_description_text(j.get("content") or ""),
             }
             for j in data
             if isinstance(j, dict)
@@ -425,6 +494,7 @@ def _fetch_ats_board(
                     "url": j.get("hostedUrl", ""),
                     "posted": j.get("createdAt"),
                     "experience": extract_experience_level(title, desc),
+                    "description": _clean_description_text(desc),
                 }
             )
         return results
@@ -452,6 +522,7 @@ def _fetch_ats_board(
                     "url": j.get("jobUrl", ""),
                     "posted": j.get("publishedAt"),
                     "experience": extract_experience_level(title, desc),
+                    "description": _clean_description_text(desc),
                 }
             )
         return results
@@ -482,6 +553,7 @@ def _fetch_ats_board(
             exp_label = exp_obj.get("label") if isinstance(exp_obj, dict) else ""
             job_id = j.get("id") or ""
             job_url = f"https://jobs.smartrecruiters.com/{identifier}/{job_id}" if job_id else ""
+            detail_url = f"https://api.smartrecruiters.com/v1/companies/{identifier}/postings/{job_id}" if job_id else ""
             results.append(
                 {
                     "title": title,
@@ -489,6 +561,9 @@ def _fetch_ats_board(
                     "url": job_url,
                     "posted": j.get("releasedDate"),
                     "experience": extract_experience_level(title, str(exp_label or "")),
+                    "description": str(exp_label or ""),
+                    "detail_url": detail_url,
+                    "detail_kind": "smartrecruiters",
                 }
             )
         return results
@@ -516,6 +591,7 @@ def _fetch_ats_board(
             title = j.get("title") or ""
             ext_path = j.get("externalPath") or ""
             job_url = f"{base_host}/en-US/{site}{ext_path}" if ext_path else ""
+            detail_url = f"{base_host}/wday/cxs/{tenant}/{site}{ext_path}" if ext_path else ""
             results.append(
                 {
                     "title": title,
@@ -523,6 +599,9 @@ def _fetch_ats_board(
                     "url": job_url,
                     "posted": j.get("postedOn"),
                     "experience": extract_experience_level(title),
+                    "description": "",
+                    "detail_url": detail_url,
+                    "detail_kind": "workday",
                 }
             )
         return results
@@ -756,6 +835,7 @@ def search_board_fallback_jobs(
                 "posted": posted,
                 "within_week_hint": posted is None,
                 "experience": extract_experience_level(clean_title, snippet),
+                "description": _clean_description_text(snippet),
                 "is_website_job": False,
                 "source_board": source,
                 "external_url": url,

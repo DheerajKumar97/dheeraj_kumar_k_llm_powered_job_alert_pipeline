@@ -46,6 +46,7 @@ class StateStore:
             "companies": {},
             "matches": {},
             "tavily_cache": {},
+            "classifications": {},
             "last_sent": None,
         }
 
@@ -69,16 +70,16 @@ class StateStore:
             state["matches"] = loaded["matches"]
         if isinstance(loaded.get("tavily_cache"), dict):
             state["tavily_cache"] = loaded["tavily_cache"]
+        if isinstance(loaded.get("classifications"), dict):
+            state["classifications"] = loaded["classifications"]
         if isinstance(loaded.get("last_sent"), str) or loaded.get("last_sent") is None:
             state["last_sent"] = loaded.get("last_sent")
         self.data = state
 
-    def save(self, now: Optional[datetime] = None) -> None:
-        """Prune stale Tavily cache entries (>14 days) and write state atomically."""
-        ref_now = (now.astimezone(IST) if now and now.tzinfo else now.replace(tzinfo=IST)) if now else datetime.now(IST)
-        cutoff = ref_now - timedelta(days=14)
-        pruned_tavily: dict[str, Any] = {}
-        for key, entry in self.data.get("tavily_cache", {}).items():
+    @staticmethod
+    def _prune_entries(entries: dict[str, Any], cutoff: datetime) -> dict[str, Any]:
+        pruned: dict[str, Any] = {}
+        for key, entry in entries.items():
             if not isinstance(entry, dict):
                 continue
             ts_raw = entry.get("at")
@@ -89,10 +90,21 @@ class StateStore:
                 if ts.tzinfo is None:
                     ts = ts.replace(tzinfo=IST)
                 if ts.astimezone(IST) >= cutoff:
-                    pruned_tavily[key] = entry
+                    pruned[key] = entry
             except ValueError:
                 continue
-        self.data["tavily_cache"] = pruned_tavily
+        return pruned
+
+    def save(self, now: Optional[datetime] = None) -> None:
+        """Prune stale cache entries (>14 days) and write state atomically."""
+        ref_now = (now.astimezone(IST) if now and now.tzinfo else now.replace(tzinfo=IST)) if now else datetime.now(IST)
+        cutoff = ref_now - timedelta(days=14)
+        self.data["tavily_cache"] = self._prune_entries(
+            self.data.get("tavily_cache", {}), cutoff
+        )
+        self.data["classifications"] = self._prune_entries(
+            self.data.get("classifications", {}), cutoff
+        )
 
         if self.path.parent and str(self.path.parent) != ".":
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -197,5 +209,43 @@ class StateStore:
         ref = now.astimezone(IST) if now.tzinfo else now.replace(tzinfo=IST)
         self.data["tavily_cache"][key] = {
             "results": list(results),
+            "at": ref.isoformat(),
+        }
+
+    def get_classification(
+        self,
+        job_url: str,
+        now: datetime,
+        ttl_days: int = 7,
+    ) -> Optional[dict[str, Any]]:
+        """Return cached OpenAI classification result if within TTL."""
+        entry = self.data["classifications"].get(job_url)
+        if not isinstance(entry, dict):
+            return None
+        at_raw = entry.get("at")
+        result = entry.get("result")
+        if not isinstance(at_raw, str) or not isinstance(result, dict):
+            return None
+        try:
+            at_dt = datetime.fromisoformat(at_raw)
+        except ValueError:
+            return None
+        if at_dt.tzinfo is None:
+            at_dt = at_dt.replace(tzinfo=IST)
+        ref = now.astimezone(IST) if now.tzinfo else now.replace(tzinfo=IST)
+        if ref - at_dt.astimezone(IST) < timedelta(days=ttl_days):
+            return dict(result)
+        return None
+
+    def set_classification(
+        self,
+        job_url: str,
+        result: dict[str, Any],
+        now: datetime,
+    ) -> None:
+        """Cache OpenAI classification result keyed by job URL."""
+        ref = now.astimezone(IST) if now.tzinfo else now.replace(tzinfo=IST)
+        self.data["classifications"][job_url] = {
+            "result": dict(result),
             "at": ref.isoformat(),
         }

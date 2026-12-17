@@ -11,16 +11,17 @@ flowchart TD
   B --> C["companies.xlsm (macro-enabled template) + cached state.json"]
   C --> D["Free direct website/ATS probe + Tavily website fallback"]
   D --> E["Official job fetch (Greenhouse / Lever / Ashby / Workday / SmartRecruiters / JSON-LD)"]
-  E --> F["7-day freshness filter + Priority 1/2/3/General ranking"]
+  E --> F["7-day freshness + India pre-filter"]
   F --> G["Tavily LinkedIn/Naukri fallback (time_range=week) when official feed is empty"]
-  G --> H["Brevo API v3: HTML table + populated macro-enabled companies.xlsm to Gmail"]
+  G --> H["OpenAI gpt-6-luna: read full JD, score 0-100 (>=55), classify Priority 1/2/3"]
+  H --> I["Brevo API v3: HTML table + populated macro-enabled companies.xlsm to Gmail"]
 ```
 
 ## Input & Output Workbook (`companies.xlsm`)
 
 - **Single macro-enabled template**: [companies.xlsm](companies.xlsm) (sheet `companies`, 150 target companies) is read directly as input and populated in-place in memory (`keep_vba=True`) as the email attachment — preserving all VBA macros (`vbaProject.bin`), formatting, and exact 14 columns:
   `Company Name`, `Company Website Link`, `Company Job Post (Website) Link`, `Company Job Post LinkedIn Link`, `Company Job Post Naukri Link`, `Job Priority`, `Job Role`, `Job Posted Source`, `Job Location`, `Job Posted Date & Time (IST)`, `Posted Within 24 Hours`, `Official Company E-mail`, `Direct HR E-mail`, `Job Posted Hours`.
-- **Freshness-only filter**: Enforces **7-day freshness** (accepting exact timestamps, date-only postings, relative dates, and Tavily `time_range="week"` results) without discarding jobs for missing company emails, non-Bangalore cities, or broader role titles. Matching Priority 1–3 BI/Analytics/Data Engineering roles are ranked ahead of `General` roles.
+- **Intelligent OpenAI JD Classification (`gpt-6-luna`)**: Evaluates full job descriptions (not exact title matching alone) for an experienced BI & Data Analytics professional (~7 years experience), scoring relevance `0–100` (keeping `>= 55`) across **Priority 1 (BI & Reporting)**, **Priority 2 (Analytics Engineering)**, and **Priority 3 (Data Engineering)** roles in India or India-eligible Remote, with parallel HTTP probing and cached classifications in `state.json`.
 - Set `ROLE_KEYWORDS` (comma-separated) in GitHub Repository Variables if you ever want an explicit keyword filter.
 
 ## Setup

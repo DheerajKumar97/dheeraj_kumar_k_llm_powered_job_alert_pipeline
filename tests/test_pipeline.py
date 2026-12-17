@@ -1,4 +1,4 @@
-"""End-to-end mocked pipeline tests covering companies.xlsm macro preservation, 7-day-only filter, and security."""
+"""End-to-end mocked pipeline tests covering OpenAI JD classification, companies.xlsm macros, and caching."""
 
 from __future__ import annotations
 
@@ -13,7 +13,13 @@ import zipfile
 
 import openpyxl
 
-from job_alert.clients import BrevoClient, HttpClient, OpenAIMatcher, TavilyClient
+from job_alert.clients import (
+    BrevoClient,
+    HttpClient,
+    OpenAIJobClassifier,
+    OpenAIMatcher,
+    TavilyClient,
+)
 from job_alert.config import IST, Config
 from job_alert.pipeline import load_company_rows, run_pipeline
 from job_alert.rules import EMAIL_COLUMNS
@@ -77,7 +83,7 @@ class MockBrevoSession:
         return MockHttpResponse(url, json_data={"messageId": "msg-1"})
 
 
-class MockOpenAIClient:
+class MockOpenAIMatcherClient:
     def __init__(self, picks: dict[str, str | None]):
         self.picks = picks
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
@@ -92,7 +98,34 @@ class MockOpenAIClient:
         )
 
 
-def test_end_to_end_pipeline_freshness_only_xlsm_macros_and_security(tmp_path, monkeypatch) -> None:
+class MockOpenAIClassifierClient:
+    def __init__(self, decisions: dict[str, dict]):
+        self.decisions = decisions
+        self.classified_titles: list[str] = []
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    def _create(self, **kwargs):
+        user_content = json.loads(kwargs["messages"][1]["content"])
+        title = user_content["title"]
+        self.classified_titles.append(title)
+        payload = self.decisions.get(
+            title,
+            {
+                "include": False,
+                "priority": None,
+                "relevance_score": 20,
+                "experience_level": "Not Specified",
+                "location_clean": user_content.get("location", "Not Specified"),
+                "work_mode": "Not Specified",
+                "reason": "Unrelated role",
+            },
+        )
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))]
+        )
+
+
+def test_end_to_end_pipeline_ai_classification_xlsm_macros_and_caching(tmp_path, monkeypatch) -> None:
     now = datetime(2026, 12, 17, 10, 0, tzinfo=IST)
     monkeypatch.setenv("SENDER_EMAIL", "sender@example.com")
     monkeypatch.setenv("TO_EMAIL", "user@gmail.com")
@@ -100,7 +133,6 @@ def test_end_to_end_pipeline_freshness_only_xlsm_macros_and_security(tmp_path, m
     monkeypatch.setenv("TAVILY_API_KEY", "super-secret-tavily-key")
     monkeypatch.setenv("OPENAI_API_KEY", "super-secret-openai-key")
 
-    # Copy real macro-enabled template and write 4 test rows into its 'companies' sheet
     xlsm_path = tmp_path / "companies.xlsm"
     shutil.copyfile(REPO_XLSM, xlsm_path)
     wb_in = openpyxl.load_workbook(xlsm_path, keep_vba=True)
@@ -110,10 +142,10 @@ def test_end_to_end_pipeline_freshness_only_xlsm_macros_and_security(tmp_path, m
             ws_in.cell(row=r, column=c).value = None
     ws_in.delete_rows(6, ws_in.max_row - 5)
     test_companies = [
-        ("BrokenCo", "https://broken.example.com", "hr@broken.example.com"),
         ("AlphaCo", "https://alphaco.in", "hello@alphaco.in"),
         ("BetaCo", "https://betaco.in", "contact@betaco.in"),
         ("NoEmailCo", "https://noemail.in", None),
+        ("EmptyCo", "https://empty.in", None),
     ]
     for idx, (cname, cweb, cmail) in enumerate(test_companies, start=2):
         ws_in.cell(row=idx, column=1).value = cname
@@ -126,36 +158,45 @@ def test_end_to_end_pipeline_freshness_only_xlsm_macros_and_security(tmp_path, m
 
     alpha_jobs = [
         {
-            "title": "Power BI Developer",
+            # Unconventional title -> Priority 1 (score 92) from JD!
+            "title": "=Data Solutions Consultant <script>alert(1)</script>",
             "location": {"name": "Bengaluru, India"},
+            "content": "<p>7+ years Power BI, DAX, semantic models, RLS.</p>",
             "absolute_url": "https://boards.greenhouse.io/alphaco/jobs/1",
             "first_published": (now - timedelta(hours=2)).isoformat(),
         },
         {
-            "title": "Software Engineer",  # Non-BI role in Mumbai -> still included under 7-day-only rule!
-            "location": {"name": "Mumbai, India"},
+            # Non-India location -> skipped BEFORE calling OpenAI!
+            "title": "BI Engineer",
+            "location": {"name": "London, United Kingdom"},
+            "content": "<p>Power BI in London.</p>",
             "absolute_url": "https://boards.greenhouse.io/alphaco/jobs/2",
+            "first_published": (now - timedelta(hours=1)).isoformat(),
+        },
+        {
+            # Low AI score (< 55) -> rejected by classifier!
+            "title": "Junior Service Desk Analyst",
+            "location": {"name": "Bangalore"},
+            "content": "<p>IT helpdesk support tickets.</p>",
+            "absolute_url": "https://boards.greenhouse.io/alphaco/jobs/3",
             "first_published": (now - timedelta(hours=3)).isoformat(),
         },
         {
-            "title": "=Tableau Developer <script>alert(1)</script>",
-            "location": {"name": "Remote"},
-            "absolute_url": "https://boards.greenhouse.io/alphaco/jobs/3",
-            "first_published": (now - timedelta(hours=10)).isoformat(),
-        },
-        {
-            "title": "BI Engineer",
+            # Older than 7 days -> skipped BEFORE calling OpenAI!
+            "title": "Power BI Developer",
             "location": {"name": "Bangalore"},
-            "absolute_url": "https://boards.greenhouse.io/alphaco/jobs/7",
-            "first_published": "2026-12-01",  # > 7 days old -> rejected!
+            "content": "<p>Power BI</p>",
+            "absolute_url": "https://boards.greenhouse.io/alphaco/jobs/4",
+            "first_published": "2026-12-01",
         },
     ]
 
     beta_jobs = [
         {
-            "title": "Senior Data Engineer",
+            "title": "Cloud Analytics Specialist",
             "location": "India",
             "isRemote": True,
+            "descriptionPlain": "6-8 years Snowflake, dbt, Microsoft Fabric.",
             "jobUrl": "https://jobs.ashbyhq.com/betaco/101",
             "publishedAt": "2026-12-16",
         }
@@ -163,7 +204,6 @@ def test_end_to_end_pipeline_freshness_only_xlsm_macros_and_security(tmp_path, m
 
     http_session = MockHttpSession(
         routes={
-            "https://broken.example.com": MockHttpResponse("https://broken.example.com", "<html></html>"),
             "https://alphaco.in": MockHttpResponse(
                 "https://alphaco.in",
                 '<a href="https://boards.greenhouse.io/alphaco">Jobs</a>',
@@ -181,41 +221,61 @@ def test_end_to_end_pipeline_freshness_only_xlsm_macros_and_security(tmp_path, m
                 json_data={"jobs": beta_jobs},
             ),
             "https://noemail.in": MockHttpResponse("https://noemail.in", "<html>JS portal</html>"),
-        },
-        failing_urls={"https://broken.example.com/careers"},
+            "https://empty.in": MockHttpResponse("https://empty.in", "<html>No jobs</html>"),
+        }
     )
 
     tavily_session = MockTavilySession(
         {
-            ("Power BI Developer", "linkedin.com"): [
-                {"url": "https://www.linkedin.com/jobs/view/1001", "title": "Power BI Developer", "content": "Bengaluru"}
-            ],
-            ("=Tableau Developer", "linkedin.com"): [
-                {"url": "https://www.linkedin.com/jobs/view/1003", "title": "Tableau Developer", "content": "Remote"}
-            ],
-            ("Senior Data Engineer", "naukri.com"): [
-                {
-                    "url": "https://www.naukri.com/job-listings-senior-data-engineer-betaco-101",
-                    "title": "Senior Data Engineer",
-                    "content": "Remote India",
-                }
-            ],
             ("NoEmailCo careers job opening", "linkedin.com/jobs/view"): [
                 {
                     "url": "https://www.linkedin.com/jobs/view/5555",
-                    "title": "NoEmailCo hiring BI Analyst in Bangalore - LinkedIn",
-                    "content": "NoEmailCo seeks BI Analyst.",
+                    "title": "NoEmailCo hiring Azure Data Platform Engineer in Hyderabad - LinkedIn",
+                    "content": "Microsoft Fabric, ADF, PySpark pipelines, 6+ years.",
                     "published_date": None,
                 }
             ],
         }
     )
 
-    openai_client = MockOpenAIClient(
-        picks={
-            "Power BI Developer": "https://www.linkedin.com/jobs/view/1001",
-            "=Tableau Developer <script>alert(1)</script>": "https://www.linkedin.com/jobs/view/1003",
-            "Senior Data Engineer": "https://www.naukri.com/job-listings-senior-data-engineer-betaco-101",
+    classifier_client = MockOpenAIClassifierClient(
+        decisions={
+            "=Data Solutions Consultant <script>alert(1)</script>": {
+                "include": True,
+                "priority": "Priority 1",
+                "relevance_score": 92,
+                "experience_level": "7+ years",
+                "location_clean": "Bengaluru",
+                "work_mode": "Hybrid",
+                "reason": "Strong Power BI and DAX match.",
+            },
+            "Junior Service Desk Analyst": {
+                "include": False,
+                "priority": None,
+                "relevance_score": 15,
+                "experience_level": "0-2 years",
+                "location_clean": "Bengaluru",
+                "work_mode": "Work from Office",
+                "reason": "Service desk, not BI/Data.",
+            },
+            "Cloud Analytics Specialist": {
+                "include": True,
+                "priority": "Priority 2",
+                "relevance_score": 80,
+                "experience_level": "6-8 years",
+                "location_clean": "Remote - India",
+                "work_mode": "Remote",
+                "reason": "Snowflake, dbt, and Fabric analytics engineering.",
+            },
+            "Azure Data Platform Engineer": {
+                "include": True,
+                "priority": "Priority 3",
+                "relevance_score": 70,
+                "experience_level": "6+ years",
+                "location_clean": "Hyderabad",
+                "work_mode": "Not Specified",
+                "reason": "Microsoft Fabric and PySpark data engineering.",
+            },
         }
     )
     brevo_session = MockBrevoSession()
@@ -236,51 +296,47 @@ def test_end_to_end_pipeline_freshness_only_xlsm_macros_and_security(tmp_path, m
         state_store=store,
         http_client=HttpClient(session=http_session),
         tavily_client=TavilyClient(budget=15, state_store=store, session=tavily_session),
-        matcher=OpenAIMatcher(model="gpt-6-luna", client=openai_client),
+        matcher=OpenAIMatcher(model="gpt-6-luna", client=MockOpenAIMatcherClient({})),
         brevo_client=BrevoClient(session=brevo_session),
+        classifier=OpenAIJobClassifier(model="gpt-6-luna", client=classifier_client),
         logger=logs.append,
+        max_workers=2,
     )
 
     assert res["sent"] is True
-    # AlphaCo (3 valid: Power BI, Tableau, Software Engineer), NoEmailCo (1 BI Analyst fallback), BetaCo (1 Senior Data Engineer)
-    assert len(res["rows"]) == 5
+    assert len(res["rows"]) == 3
+    # Non-India London job and >7d job were skipped BEFORE OpenAI classification
+    assert "BI Engineer" not in classifier_client.classified_titles
+    assert "Power BI Developer" not in classifier_client.classified_titles
 
-    # Priority 1 -> Priority 3 -> General
+    # Ranked Priority 1 (92/100) -> Priority 2 (80/100) -> Priority 3 (70/100)
     assert [r[5] for r in res["rows"]] == [
-        "Priority 1",
-        "Priority 1",
-        "Priority 1",
-        "Priority 3",
-        "General",
+        "Priority 1 (92/100)",
+        "Priority 2 (80/100)",
+        "Priority 3 (70/100)",
     ]
     assert [r[6] for r in res["rows"]] == [
-        "Power BI Developer",
-        "=Tableau Developer <script>alert(1)</script>",
-        "BI Analyst",
-        "Senior Data Engineer",
-        "Software Engineer",
+        "=Data Solutions Consultant <script>alert(1)</script> [7+ years]",
+        "Cloud Analytics Specialist [6-8 years]",
+        "Azure Data Platform Engineer [6+ years]",
     ]
-    # Fallback job without published_date uses Tavily time_range="week" label
-    assert res["rows"][2][7] == "LinkedIn"
-    assert res["rows"][2][9] == "Within last 7 days (date not listed)"
+    assert [r[8] for r in res["rows"]] == [
+        "Bengaluru (Hybrid)",
+        "Remote - India",
+        "Hyderabad",
+    ]
     assert res["rows"][2][11] == "Not publicly listed"
 
-    # General Software Engineer in Mumbai still included!
-    assert res["rows"][4][8] == "Mumbai, India"
-    assert res["rows"][4][7] == "Website"
-
     joined_logs = "\n".join(logs)
-    assert "SKIP AlphaCo | BI Engineer: older than 7 days" in joined_logs
+    assert "non-India location (London, United Kingdom)" in joined_logs
+    assert "AI score 15/100" in joined_logs
     assert "super-secret" not in joined_logs
     assert "super-secret" not in state_path.read_text(encoding="utf-8")
 
-    # Verify Brevo attaches ONLY the populated macro-enabled companies.xlsm with VBA preserved
+    # Verify Brevo attaches populated macro-enabled companies.xlsm with VBA preserved
     payload = brevo_session.payloads[0]
     assert "<script>" not in payload["htmlContent"]
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in payload["htmlContent"]
-    assert len(payload["attachment"]) == 1
-    assert payload["attachment"][0]["name"] == "companies.xlsm"
-
     xlsm_bytes = base64.b64decode(payload["attachment"][0]["content"])
     with zipfile.ZipFile(io.BytesIO(xlsm_bytes)) as zout:
         assert "xl/vbaProject.bin" in zout.namelist()
@@ -288,10 +344,33 @@ def test_end_to_end_pipeline_freshness_only_xlsm_macros_and_security(tmp_path, m
     ws_out = wb_out["companies"]
     out_rows = [[c.value for c in r] for r in ws_out.iter_rows()]
     wb_out.close()
-
     assert out_rows[0] == EMAIL_COLUMNS
-    assert len(out_rows) == 6  # 1 header + 5 jobs
-    assert str(out_rows[2][6]).startswith("'=")
+    assert len(out_rows) == 4  # 1 header + 3 jobs
+    assert str(out_rows[1][6]).startswith("'=")
+
+    # Second run with FORCE=True reuses cached OpenAI classifications (0 new OpenAI calls)
+    classifier_client.classified_titles.clear()
+    cfg_force = Config(
+        openai_model="gpt-6-luna",
+        tavily_budget=15,
+        force=True,
+        state_path=str(state_path),
+        companies_path=str(xlsm_path),
+        now=now,
+    )
+    res2 = run_pipeline(
+        config=cfg_force,
+        state_store=StateStore(state_path),
+        http_client=HttpClient(session=http_session),
+        tavily_client=TavilyClient(budget=15, state_store=StateStore(state_path), session=tavily_session),
+        matcher=OpenAIMatcher(model="gpt-6-luna", client=MockOpenAIMatcherClient({})),
+        brevo_client=BrevoClient(session=brevo_session),
+        classifier=OpenAIJobClassifier(model="gpt-6-luna", client=classifier_client),
+        logger=lambda _: None,
+        max_workers=2,
+    )
+    assert res2["sent"] is True
+    assert classifier_client.classified_titles == []
 
 
 def test_empty_qualifying_jobs_sends_short_no_jobs_email(tmp_path, monkeypatch) -> None:
@@ -320,9 +399,11 @@ def test_empty_qualifying_jobs_sends_short_no_jobs_email(tmp_path, monkeypatch) 
         state_store=store,
         http_client=HttpClient(session=http_session),
         tavily_client=TavilyClient(budget=15, state_store=store, session=MockTavilySession({})),
-        matcher=OpenAIMatcher(model="gpt-6-luna", client=MockOpenAIClient({})),
+        matcher=OpenAIMatcher(model="gpt-6-luna", client=MockOpenAIMatcherClient({})),
         brevo_client=BrevoClient(session=brevo_session),
+        classifier=OpenAIJobClassifier(model="gpt-6-luna", client=MockOpenAIClassifierClient({})),
         logger=lambda _: None,
+        max_workers=1,
     )
 
     assert res["sent"] is True

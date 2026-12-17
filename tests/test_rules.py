@@ -16,11 +16,13 @@ from job_alert.rules import (
     format_posted_ist,
     format_relative_posted,
     format_role_priority,
+    is_obviously_non_india_location,
     is_within_24_hours,
     match_role_priority,
     normalize_location,
     parse_posted_time,
     parse_posted_time_info,
+    priority_label_to_rank,
     sanitize_csv_cell,
     sort_jobs_by_priority_and_date,
     sort_jobs_newest_first,
@@ -136,6 +138,32 @@ class TestLocationRules:
     )
     def test_normalize_location(self, raw: str | None, expected: str | None) -> None:
         assert normalize_location(raw) == expected
+
+    @pytest.mark.parametrize(
+        ("loc", "expected"),
+        [
+            ("London, England, United Kingdom", True),
+            ("Stockholm, Stockholm County, se", True),
+            ("Remote, us, Remote", True),
+            ("Paris", True),
+            ("Singapore", True),
+            ("Bengaluru, India", False),
+            ("Hyderabad", False),
+            ("5 Locations", False),
+            ("Remote", False),
+            ("Not specified", False),
+            ("", False),
+            (None, False),
+        ],
+    )
+    def test_is_obviously_non_india_location(self, loc: str | None, expected: bool) -> None:
+        assert is_obviously_non_india_location(loc) is expected
+
+    def test_priority_label_to_rank(self) -> None:
+        assert priority_label_to_rank("Priority 1") == 1
+        assert priority_label_to_rank("Priority 2") == 2
+        assert priority_label_to_rank("Priority 3") == 3
+        assert priority_label_to_rank(None) == 99
 
 
 class TestDateTimeAndInclusion:

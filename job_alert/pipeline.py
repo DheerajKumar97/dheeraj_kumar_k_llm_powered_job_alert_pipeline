@@ -1,29 +1,40 @@
-"""End-to-end Job Alert orchestration pipeline."""
+"""End-to-end Job Alert orchestration pipeline with parallel probing and OpenAI JD classification."""
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import csv
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 import openpyxl
 
-from job_alert.clients import BrevoClient, HttpClient, OpenAIMatcher, TavilyClient
+from job_alert.clients import (
+    BrevoClient,
+    HttpClient,
+    OpenAIJobClassifier,
+    OpenAIMatcher,
+    TavilyClient,
+)
 from job_alert.config import Config
 from job_alert.rules import (
     evaluate_job,
     format_posted_ist,
     format_relative_posted,
     format_role_priority,
+    is_obviously_non_india_location,
     is_within_24_hours,
     parse_posted_time_info,
-    sort_jobs_by_priority_and_date,
+    priority_label_to_rank,
     sort_jobs_newest_first,
 )
 from job_alert.sources import (
     confirm_external_listing,
     discover_company_profile,
+    fetch_job_description,
     fetch_official_jobs,
+    merge_profile_row,
+    probe_company_metadata_http,
     search_board_fallback_jobs,
 )
 from job_alert.state import StateStore, compute_slot
@@ -106,14 +117,16 @@ def load_company_rows(path: str | Path) -> list[dict[str, str]]:
     return rows
 
 
-def _filter_jobs(
+def _filter_fresh_india_candidates(
     raw_jobs: list[dict[str, Any]],
     config: Config,
     now,
     name: str,
     is_fallback: bool,
     logger: Callable[[str], None],
+    max_candidates_per_company: int = 10,
 ) -> list[dict[str, Any]]:
+    """Filter jobs by 7-day freshness and exclude obviously non-India locations."""
     matching: list[dict[str, Any]] = []
     for job in raw_jobs:
         ok, loc_label, role_priority, skip_reason = evaluate_job(
@@ -124,6 +137,10 @@ def _filter_jobs(
         )
         if not ok:
             logger(f"SKIP {name} | {job.get('title') or '<untitled>'}: {skip_reason}")
+            continue
+
+        if is_obviously_non_india_location(loc_label):
+            logger(f"SKIP {name} | {job['title']}: non-India location ({loc_label})")
             continue
 
         raw_posted = job.get("posted")
@@ -151,12 +168,17 @@ def _filter_jobs(
         )
 
     matching = sort_jobs_newest_first(matching, lambda j: j["posted"])
-    for overflow in matching[config.max_jobs_per_company :]:
-        logger(
-            f"SKIP {name} | {overflow['title']}: "
-            f"exceeded max {config.max_jobs_per_company} newest jobs per company"
-        )
-    return matching[: config.max_jobs_per_company]
+    return matching[:max_candidates_per_company]
+
+
+def _format_ai_location(location_clean: str, work_mode: str) -> str:
+    loc = (location_clean or "Not Specified").strip()
+    mode = (work_mode or "Not Specified").strip()
+    if mode in ("Not Specified", ""):
+        return loc
+    if mode.lower() in loc.lower():
+        return loc
+    return f"{loc} ({mode})"
 
 
 def _build_row(
@@ -170,13 +192,23 @@ def _build_row(
     website = (profile.get("website") or "").strip() or "Not publicly listed"
     official_email = (profile.get("official_email") or "").strip() or "Not publicly listed"
     hr_email = (profile.get("hr_email") or "").strip() or "Not publicly listed"
-    location_label = (job.get("location_label") or "").strip() or "Not specified"
+    location_label = (job.get("ai_location") or job.get("location_label") or "").strip() or "Not specified"
     posted = job["posted"]
     is_exact_time = bool(job.get("is_exact_time", True))
     date_not_listed = bool(job.get("date_not_listed", False))
-    priority_label = format_role_priority(job.get("role_priority"))
-    is_website_job = bool(job.get("is_website_job", True))
 
+    ai_priority = job.get("ai_priority") or format_role_priority(job.get("role_priority"))
+    ai_score = job.get("ai_score")
+    priority_cell = f"{ai_priority} ({ai_score}/100)" if ai_score is not None else ai_priority
+
+    ai_exp = (job.get("ai_experience") or "").strip()
+    role_cell = (
+        f"{job['title']} [{ai_exp}]"
+        if ai_exp and ai_exp.lower() != "not specified"
+        else job["title"]
+    )
+
+    is_website_job = bool(job.get("is_website_job", True))
     source_labels: list[str] = []
     if is_website_job:
         source_labels.append("Website")
@@ -205,7 +237,7 @@ def _build_row(
         date_not_listed=date_not_listed,
     )
 
-    if not all([company_name, job.get("title"), posted_source, posted_ist]):
+    if not all([company_name, role_cell, posted_source, posted_ist]):
         return None, "missing required output fields"
 
     return [
@@ -214,8 +246,8 @@ def _build_row(
         website_job_link,
         links.get("linkedin", "-"),
         links.get("naukri", "-"),
-        priority_label,
-        job["title"],
+        priority_cell,
+        role_cell,
         posted_source,
         location_label,
         posted_ist,
@@ -226,6 +258,24 @@ def _build_row(
     ], None
 
 
+def _probe_company_worker(
+    raw_row: dict[str, str],
+    cached_profile: dict[str, str],
+    http: HttpClient,
+) -> tuple[str, dict[str, str], list[dict[str, Any]], Optional[Exception]]:
+    """Run thread-safe HTTP profile probing and ATS fetching for a single company."""
+    name = (raw_row.get("company_name") or "").strip()
+    try:
+        profile = merge_profile_row(cached_profile, raw_row)
+        profile = probe_company_metadata_http(profile, http)
+        raw_jobs: list[dict[str, Any]] = []
+        if profile.get("website"):
+            raw_jobs = fetch_official_jobs(profile, http, company_name=name)
+        return name, profile, raw_jobs, None
+    except Exception as exc:
+        return name, cached_profile, [], exc
+
+
 def run_pipeline(
     config: Config,
     state_store: Optional[StateStore] = None,
@@ -233,7 +283,9 @@ def run_pipeline(
     tavily_client: Optional[TavilyClient] = None,
     matcher: Optional[OpenAIMatcher] = None,
     brevo_client: Optional[BrevoClient] = None,
+    classifier: Optional[OpenAIJobClassifier] = None,
     logger: Callable[[str], None] = print,
+    max_workers: int = 10,
 ) -> dict[str, Any]:
     """Run the full job alert pipeline and return an execution summary."""
     now = config.effective_now()
@@ -249,69 +301,148 @@ def run_pipeline(
     http = http_client or HttpClient()
     tavily = tavily_client or TavilyClient(budget=config.tavily_budget, state_store=store)
     openai_matcher = matcher or OpenAIMatcher(model=config.openai_model)
+    job_classifier = classifier or OpenAIJobClassifier(model=config.openai_model)
     emailer = brevo_client or BrevoClient()
 
-    candidates: list[tuple[str, dict[str, str], dict[str, Any]]] = []
+    pre_candidates: list[tuple[str, dict[str, str], dict[str, Any]]] = []
     fallback_queue: list[tuple[str, dict[str, str]]] = []
     rows: list[list[str]] = []
 
     try:
         company_rows = load_company_rows(config.companies_path)
-
-        # Phase 1: Official websites & direct public ATS feeds (free HTTP first)
+        valid_rows: list[tuple[dict[str, str], dict[str, str]]] = []
         for raw_row in company_rows:
             name = (raw_row.get("company_name") or "").strip()
             if not name:
                 logger("SKIP <unnamed>: missing company_name")
                 continue
+            valid_rows.append((raw_row, store.get_company(name)))
+
+        # Phase 1: Parallel HTTP homepage + public ATS probing
+        if max_workers > 1 and len(valid_rows) > 1:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                probe_results = list(
+                    pool.map(
+                        lambda item: _probe_company_worker(item[0], item[1], http),
+                        valid_rows,
+                    )
+                )
+        else:
+            probe_results = [
+                _probe_company_worker(raw_row, cached, http)
+                for raw_row, cached in valid_rows
+            ]
+
+        for (raw_row, _), (name, profile, raw_jobs, err) in zip(valid_rows, probe_results):
+            if err is not None:
+                logger(f"ERROR {name}: {type(err).__name__}: {err}")
+                continue
 
             try:
-                profile = discover_company_profile(raw_row, store, http, tavily, now)
-                if not profile or not profile.get("website"):
+                if not profile.get("website") and tavily.remaining_budget > 0:
+                    discovered = discover_company_profile(raw_row, store, http, tavily, now)
+                    if discovered and discovered.get("website"):
+                        profile = discovered
+                        raw_jobs = fetch_official_jobs(profile, http, company_name=name)
+
+                if not profile.get("website"):
                     fallback_queue.append((name, profile or {"company_name": name}))
                     continue
 
-                raw_jobs = fetch_official_jobs(profile, http, company_name=name)
                 store.set_company(name, profile)
-                kept = _filter_jobs(raw_jobs, config, now, name, is_fallback=False, logger=logger)
-                logger(f"{name}: {len(kept)} recent website jobs (from {len(raw_jobs)} fetched)")
+                kept = _filter_fresh_india_candidates(
+                    raw_jobs, config, now, name, is_fallback=False, logger=logger
+                )
+                logger(f"{name}: {len(kept)} fresh India/Remote candidates (from {len(raw_jobs)} fetched)")
                 if kept:
                     for job in kept:
-                        candidates.append((name, profile, job))
+                        pre_candidates.append((name, profile, job))
                 else:
                     fallback_queue.append((name, profile))
             except Exception as exc:
                 logger(f"ERROR {name}: {type(exc).__name__}: {exc}")
 
-        # Phase 2: Clean Tavily LinkedIn/Naukri fallback for companies without official ATS hits
+        # Phase 2: Clean Tavily LinkedIn/Naukri fallback for companies without fresh official hits
         for name, profile in fallback_queue:
             if tavily.remaining_budget <= 0:
                 logger(f"SKIP {name}: Tavily budget exhausted during board fallback")
                 continue
             try:
                 raw_jobs = search_board_fallback_jobs(name, tavily, now)
-                kept = _filter_jobs(raw_jobs, config, now, name, is_fallback=True, logger=logger)
-                logger(f"{name}: {len(kept)} recent board fallback jobs (from {len(raw_jobs)} fetched)")
+                kept = _filter_fresh_india_candidates(
+                    raw_jobs, config, now, name, is_fallback=True, logger=logger
+                )
+                logger(f"{name}: {len(kept)} fresh board fallback candidates (from {len(raw_jobs)} fetched)")
                 for job in kept:
-                    candidates.append((name, profile, job))
+                    pre_candidates.append((name, profile, job))
             except Exception as exc:
                 logger(f"ERROR {name} (fallback): {type(exc).__name__}: {exc}")
 
-        candidates = sorted(
-            candidates,
+        # Phase 3: OpenAI gpt-6-luna JD reading, relevance scoring (>= 55), and classification
+        qualified_candidates: list[tuple[str, dict[str, str], dict[str, Any]]] = []
+        company_kept_counts: dict[str, int] = {}
+
+        for name, profile, job in pre_candidates:
+            if company_kept_counts.get(name, 0) >= config.max_jobs_per_company:
+                logger(
+                    f"SKIP {name} | {job['title']}: "
+                    f"exceeded max {config.max_jobs_per_company} qualifying jobs per company"
+                )
+                continue
+
+            try:
+                cached_cls = store.get_classification(job["url"], now)
+                if cached_cls is None:
+                    full_desc = fetch_job_description(job, http)
+                    enriched_job = {**job, "description": full_desc}
+                    cached_cls = job_classifier.classify_job(name, enriched_job)
+                    store.set_classification(job["url"], cached_cls, now)
+            except Exception as exc:
+                logger(f"ERROR {name} | {job['title']} (AI classify): {type(exc).__name__}: {exc}")
+                continue
+
+            if not cached_cls.get("include"):
+                logger(
+                    f"SKIP {name} | {job['title']}: "
+                    f"AI score {cached_cls.get('relevance_score', 0)}/100 "
+                    f"({cached_cls.get('reason') or 'excluded'})"
+                )
+                continue
+
+            company_kept_counts[name] = company_kept_counts.get(name, 0) + 1
+            qualified_candidates.append(
+                (
+                    name,
+                    profile,
+                    {
+                        **job,
+                        "ai_priority": cached_cls["priority"],
+                        "ai_score": cached_cls["relevance_score"],
+                        "ai_experience": cached_cls["experience_level"],
+                        "ai_location": _format_ai_location(
+                            cached_cls["location_clean"], cached_cls["work_mode"]
+                        ),
+                    },
+                )
+            )
+
+        # Phase 4: Rank Priority 1 -> 2 -> 3, then highest AI score, then newest date
+        qualified_candidates = sorted(
+            qualified_candidates,
             key=lambda item: (
-                int(item[2].get("role_priority") or 99),
+                priority_label_to_rank(item[2].get("ai_priority")),
+                -int(item[2].get("ai_score") or 0),
                 bool(item[2].get("date_not_listed", False)),
                 -item[2]["posted"].timestamp(),
             ),
         )
 
         seen_rows: set[tuple[str, str, str]] = set()
-        for name, profile, job in candidates:
+        for name, profile, job in qualified_candidates:
             dedupe_key = (
                 name.lower(),
                 job["title"].strip().lower(),
-                (job.get("location_label") or "").lower(),
+                (job.get("ai_location") or "").lower(),
             )
             if dedupe_key in seen_rows:
                 continue
