@@ -153,6 +153,50 @@ class TestCompanyDiscovery:
         assert len(tavily_session.calls) == 1
         assert len(http_session.calls) == http_calls_before
 
+    def test_direct_website_and_ats_slug_probing_uses_zero_tavily_credits(self, tmp_path) -> None:
+        now = datetime(2026, 12, 17, 9, 0, tzinfo=IST)
+        store = StateStore(tmp_path / "state.json")
+        store.load()
+
+        http = HttpClient(
+            session=FakeHttpSession(
+                {
+                    "https://www.thoughtworks.com": FakeResponse(
+                        "https://www.thoughtworks.com",
+                        "<html><title>Thoughtworks</title><a href='/careers'>Careers</a></html>",
+                    ),
+                    "https://www.thoughtworks.com/careers": FakeResponse(
+                        "https://www.thoughtworks.com/careers",
+                        "<html><body>Careers page</body></html>",
+                    ),
+                    "https://boards-api.greenhouse.io/v1/boards/thoughtworks/jobs?content=true": FakeResponse(
+                        "https://boards-api.greenhouse.io/v1/boards/thoughtworks/jobs?content=true",
+                        json_data={
+                            "jobs": [
+                                {
+                                    "title": "Data Analyst",
+                                    "location": {"name": "Bengaluru"},
+                                    "absolute_url": "https://boards.greenhouse.io/thoughtworks/jobs/1",
+                                    "first_published": "2026-12-17T01:00:00Z",
+                                }
+                            ]
+                        },
+                    ),
+                }
+            )
+        )
+        tavily_session = FakeTavilySession({})
+        tavily = TavilyClient(budget=5, state_store=store, session=tavily_session, api_key="test")
+
+        profile = discover_company_profile({"company_name": "Thoughtworks"}, store, http, tavily, now)
+        assert profile is not None
+        assert profile["website"] == "https://www.thoughtworks.com"
+        assert tavily.remaining_budget == 5
+
+        jobs = fetch_official_jobs(profile, http, company_name="Thoughtworks")
+        assert len(jobs) == 1
+        assert profile["ats_board"] == "greenhouse:thoughtworks"
+
 
 class TestJobExtractors:
     def test_greenhouse_lever_ashby_extractors_handle_nulls(self) -> None:
@@ -419,12 +463,12 @@ class TestConfirmationAndOpenAIMatcher:
 
         tavily_session = FakeTavilySession(
             {
-                "linkedin.com": [
+                "linkedin.com/jobs/view": [
                     {
                         "url": "https://www.linkedin.com/jobs/view/9001",
                         "title": "Globant hiring Power BI Developer in Bengaluru, India - LinkedIn",
                         "content": "Globant requires 3-5 years in Power BI.",
-                        "published_date": "Thu, 17 Dec 2026 02:00:00 GMT",
+                        "published_date": None,
                     },
                     {
                         "url": "https://www.naukri.com/job-listings-data-analyst-otherco-99",
@@ -437,8 +481,10 @@ class TestConfirmationAndOpenAIMatcher:
         tavily = TavilyClient(budget=3, state_store=store, session=tavily_session, api_key="test")
         jobs = search_board_fallback_jobs("Globant", tavily, now)
         assert tavily_session.calls[0]["time_range"] == "week"
+        assert tavily_session.calls[0]["query"] == "Globant careers job opening"
         assert len(jobs) == 1
         assert jobs[0]["title"] == "Power BI Developer"
         assert jobs[0]["location"] == "Bangalore"
         assert jobs[0]["source_board"] == "linkedin"
+        assert jobs[0]["within_week_hint"] is True
         assert jobs[0]["experience"] == "3-5 years"

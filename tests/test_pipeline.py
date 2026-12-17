@@ -1,14 +1,15 @@
-"""End-to-end mocked pipeline tests covering relaxed rules, fallback, priorities, and security."""
+"""End-to-end mocked pipeline tests covering companies.xlsm macro preservation, 7-day-only filter, and security."""
 
 from __future__ import annotations
 
 import base64
-import csv
 from datetime import datetime, timedelta
 import io
 import json
 from pathlib import Path
+import shutil
 from types import SimpleNamespace
+import zipfile
 
 import openpyxl
 
@@ -17,6 +18,8 @@ from job_alert.config import IST, Config
 from job_alert.pipeline import load_company_rows, run_pipeline
 from job_alert.rules import EMAIL_COLUMNS
 from job_alert.state import StateStore
+
+REPO_XLSM = Path(__file__).resolve().parent.parent / "companies.xlsm"
 
 
 class MockHttpResponse:
@@ -89,7 +92,7 @@ class MockOpenAIClient:
         )
 
 
-def test_end_to_end_pipeline_relaxed_rules_fallback_and_security(tmp_path, monkeypatch) -> None:
+def test_end_to_end_pipeline_freshness_only_xlsm_macros_and_security(tmp_path, monkeypatch) -> None:
     now = datetime(2026, 12, 17, 10, 0, tzinfo=IST)
     monkeypatch.setenv("SENDER_EMAIL", "sender@example.com")
     monkeypatch.setenv("TO_EMAIL", "user@gmail.com")
@@ -97,89 +100,62 @@ def test_end_to_end_pipeline_relaxed_rules_fallback_and_security(tmp_path, monke
     monkeypatch.setenv("TAVILY_API_KEY", "super-secret-tavily-key")
     monkeypatch.setenv("OPENAI_API_KEY", "super-secret-openai-key")
 
-    companies_csv = tmp_path / "companies.csv"
-    companies_csv.write_text(
-        "\n".join(
-            [
-                "company_name,website,careers,official_email,hr_email",
-                "BrokenCo,https://broken.example.com,https://broken.example.com/careers,hr@broken.example.com,",
-                "AlphaCo,https://alphaco.in,https://alphaco.in/careers,hello@alphaco.in,",
-                "BetaCo,https://betaco.in,https://betaco.in/careers,contact@betaco.in,talent@betaco.in",
-                # NoEmailCo has NO email on website -> still kept with "Not publicly listed"!
-                "NoEmailCo,https://noemail.in,https://noemail.in/careers,,",
-            ]
-        ),
-        encoding="utf-8",
-    )
+    # Copy real macro-enabled template and write 4 test rows into its 'companies' sheet
+    xlsm_path = tmp_path / "companies.xlsm"
+    shutil.copyfile(REPO_XLSM, xlsm_path)
+    wb_in = openpyxl.load_workbook(xlsm_path, keep_vba=True)
+    ws_in = wb_in["companies"]
+    for r in range(2, ws_in.max_row + 1):
+        for c in range(1, ws_in.max_column + 1):
+            ws_in.cell(row=r, column=c).value = None
+    ws_in.delete_rows(6, ws_in.max_row - 5)
+    test_companies = [
+        ("BrokenCo", "https://broken.example.com", "hr@broken.example.com"),
+        ("AlphaCo", "https://alphaco.in", "hello@alphaco.in"),
+        ("BetaCo", "https://betaco.in", "contact@betaco.in"),
+        ("NoEmailCo", "https://noemail.in", None),
+    ]
+    for idx, (cname, cweb, cmail) in enumerate(test_companies, start=2):
+        ws_in.cell(row=idx, column=1).value = cname
+        ws_in.cell(row=idx, column=2).value = cweb
+        ws_in.cell(row=idx, column=12).value = cmail
+    wb_in.save(xlsm_path)
+    wb_in.close()
+
     state_path = tmp_path / "state.json"
 
-    # AlphaCo has 7 jobs on Greenhouse:
-    # - Priority 1 (2h ago): Power BI Developer (confirmed on LinkedIn)
-    # - Priority 1 (3h ago): Data Analyst (website-only, unconfirmed -> STILL INCLUDED!)
-    # - Priority 1 (10h ago): =Tableau Developer <script>alert(1)</script> (formula + XSS escaping)
-    # - Priority 2 (30h ago): Analytics Engineer
-    # - Priority 2 (40h ago): Snowflake BI Engineer
-    # - Priority 3 (50h ago): Data Engineer (overflow #6, skipped)
-    # - Old date-only BI Engineer (10 days ago -> rejected)
     alpha_jobs = [
         {
             "title": "Power BI Developer",
             "location": {"name": "Bengaluru, India"},
-            "content": "<p>Minimum 3-5 years in Power BI and DAX.</p>",
             "absolute_url": "https://boards.greenhouse.io/alphaco/jobs/1",
             "first_published": (now - timedelta(hours=2)).isoformat(),
         },
         {
-            "title": "Data Analyst",
-            "location": {"name": "Remote - India"},
-            "content": "2+ years experience.",
+            "title": "Software Engineer",  # Non-BI role in Mumbai -> still included under 7-day-only rule!
+            "location": {"name": "Mumbai, India"},
             "absolute_url": "https://boards.greenhouse.io/alphaco/jobs/2",
             "first_published": (now - timedelta(hours=3)).isoformat(),
         },
         {
             "title": "=Tableau Developer <script>alert(1)</script>",
             "location": {"name": "Remote"},
-            "content": "4+ years of dashboarding.",
             "absolute_url": "https://boards.greenhouse.io/alphaco/jobs/3",
             "first_published": (now - timedelta(hours=10)).isoformat(),
         },
         {
-            "title": "Analytics Engineer",
-            "location": {"name": "Bangalore"},
-            "content": "",
-            "absolute_url": "https://boards.greenhouse.io/alphaco/jobs/4",
-            "first_published": (now - timedelta(hours=30)).isoformat(),
-        },
-        {
-            "title": "Snowflake BI Engineer",
-            "location": {"name": "Bangalore"},
-            "content": "",
-            "absolute_url": "https://boards.greenhouse.io/alphaco/jobs/5",
-            "first_published": (now - timedelta(hours=40)).isoformat(),
-        },
-        {
-            "title": "Data Engineer",
-            "location": {"name": "Bangalore"},
-            "content": "",
-            "absolute_url": "https://boards.greenhouse.io/alphaco/jobs/6",
-            "first_published": (now - timedelta(hours=50)).isoformat(),
-        },
-        {
             "title": "BI Engineer",
             "location": {"name": "Bangalore"},
-            "content": "",
             "absolute_url": "https://boards.greenhouse.io/alphaco/jobs/7",
-            "first_published": "2026-12-01",
+            "first_published": "2026-12-01",  # > 7 days old -> rejected!
         },
     ]
 
-    # BetaCo has a date-only Priority 3 job (yesterday)
     beta_jobs = [
         {
             "title": "Senior Data Engineer",
             "location": "India",
             "isRemote": True,
-            "descriptionPlain": "Requires 6+ years in data pipelines.",
             "jobUrl": "https://jobs.ashbyhq.com/betaco/101",
             "publishedAt": "2026-12-16",
         }
@@ -187,24 +163,24 @@ def test_end_to_end_pipeline_relaxed_rules_fallback_and_security(tmp_path, monke
 
     http_session = MockHttpSession(
         routes={
-            "https://alphaco.in/careers": MockHttpResponse(
-                "https://alphaco.in/careers",
+            "https://broken.example.com": MockHttpResponse("https://broken.example.com", "<html></html>"),
+            "https://alphaco.in": MockHttpResponse(
+                "https://alphaco.in",
                 '<a href="https://boards.greenhouse.io/alphaco">Jobs</a>',
             ),
             "https://boards-api.greenhouse.io/v1/boards/alphaco/jobs?content=true": MockHttpResponse(
                 "https://boards-api.greenhouse.io/v1/boards/alphaco/jobs?content=true",
                 json_data={"jobs": alpha_jobs},
             ),
-            "https://betaco.in/careers": MockHttpResponse(
-                "https://betaco.in/careers",
+            "https://betaco.in": MockHttpResponse(
+                "https://betaco.in",
                 '<a href="https://jobs.ashbyhq.com/betaco">Jobs</a>',
             ),
             "https://api.ashbyhq.com/posting-api/job-board/betaco": MockHttpResponse(
                 "https://api.ashbyhq.com/posting-api/job-board/betaco",
                 json_data={"jobs": beta_jobs},
             ),
-            # NoEmailCo has JS-only careers page -> triggers Tavily LinkedIn/Naukri fallback!
-            "https://noemail.in/careers": MockHttpResponse("https://noemail.in/careers", "<html>JS portal</html>"),
+            "https://noemail.in": MockHttpResponse("https://noemail.in", "<html>JS portal</html>"),
         },
         failing_urls={"https://broken.example.com/careers"},
     )
@@ -224,12 +200,12 @@ def test_end_to_end_pipeline_relaxed_rules_fallback_and_security(tmp_path, monke
                     "content": "Remote India",
                 }
             ],
-            ('"NoEmailCo"', "linkedin.com"): [
+            ("NoEmailCo careers job opening", "linkedin.com/jobs/view"): [
                 {
                     "url": "https://www.linkedin.com/jobs/view/5555",
                     "title": "NoEmailCo hiring BI Analyst in Bangalore - LinkedIn",
-                    "content": "NoEmailCo seeks BI Analyst with 2-4 years experience.",
-                    "published_date": (now - timedelta(hours=4)).isoformat(),
+                    "content": "NoEmailCo seeks BI Analyst.",
+                    "published_date": None,
                 }
             ],
         }
@@ -250,7 +226,7 @@ def test_end_to_end_pipeline_relaxed_rules_fallback_and_security(tmp_path, monke
         role_keywords=(),
         tavily_budget=15,
         state_path=str(state_path),
-        companies_path=str(companies_csv),
+        companies_path=str(xlsm_path),
         now=now,
     )
     logs: list[str] = []
@@ -266,55 +242,56 @@ def test_end_to_end_pipeline_relaxed_rules_fallback_and_security(tmp_path, monke
     )
 
     assert res["sent"] is True
-    # 5 from AlphaCo (including website-only Data Analyst!) + 1 NoEmailCo fallback + 1 BetaCo date-only = 7 rows
-    assert len(res["rows"]) == 7
+    # AlphaCo (3 valid: Power BI, Tableau, Software Engineer), NoEmailCo (1 BI Analyst fallback), BetaCo (1 Senior Data Engineer)
+    assert len(res["rows"]) == 5
 
-    # Priority 1 rows first (Power BI 2h, Data Analyst 3h website-only, NoEmailCo BI Analyst 4h fallback, Tableau 10h)
-    assert [r[5] for r in res["rows"][:4]] == [
-        "Power BI Developer",
-        "Data Analyst",
-        "BI Analyst",
-        "=Tableau Developer <script>alert(1)</script>",
+    # Priority 1 -> Priority 3 -> General
+    assert [r[5] for r in res["rows"]] == [
+        "Priority 1",
+        "Priority 1",
+        "Priority 1",
+        "Priority 3",
+        "General",
     ]
-    assert res["rows"][1][8] == "Website"  # Website-only job kept!
-    assert res["rows"][2][2] == "-"        # Fallback job has "-" for Website job post
-    assert res["rows"][2][3] == "https://www.linkedin.com/jobs/view/5555"
-    assert res["rows"][2][8] == "LinkedIn"
-    assert res["rows"][2][12] == "Not publicly listed"  # Missing email fallback!
+    assert [r[6] for r in res["rows"]] == [
+        "Power BI Developer",
+        "=Tableau Developer <script>alert(1)</script>",
+        "BI Analyst",
+        "Senior Data Engineer",
+        "Software Engineer",
+    ]
+    # Fallback job without published_date uses Tavily time_range="week" label
+    assert res["rows"][2][7] == "LinkedIn"
+    assert res["rows"][2][9] == "Within last 7 days (date not listed)"
+    assert res["rows"][2][11] == "Not publicly listed"
 
-    # BetaCo date-only Priority 3 row at end
-    beta_row = res["rows"][-1]
-    assert beta_row[5] == "Senior Data Engineer"
-    assert beta_row[6] == "Priority 3"
-    assert beta_row[10] == "16 Dec 2026 (time not listed)"
-    assert beta_row[11] == "Yes"
-    assert beta_row[14] == "1 day ago"
+    # General Software Engineer in Mumbai still included!
+    assert res["rows"][4][8] == "Mumbai, India"
+    assert res["rows"][4][7] == "Website"
 
     joined_logs = "\n".join(logs)
-    assert "ERROR BrokenCo" in joined_logs
-    assert "SKIP AlphaCo | Data Engineer: exceeded max 5" in joined_logs
     assert "SKIP AlphaCo | BI Engineer: older than 7 days" in joined_logs
     assert "super-secret" not in joined_logs
     assert "super-secret" not in state_path.read_text(encoding="utf-8")
 
-    # Verify Brevo email payload: HTML escaped + BOTH CSV and XLSX attachments sanitized
+    # Verify Brevo attaches ONLY the populated macro-enabled companies.xlsm with VBA preserved
     payload = brevo_session.payloads[0]
     assert "<script>" not in payload["htmlContent"]
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in payload["htmlContent"]
-    assert len(payload["attachment"]) == 2
+    assert len(payload["attachment"]) == 1
+    assert payload["attachment"][0]["name"] == "companies.xlsm"
 
-    csv_bytes = base64.b64decode(payload["attachment"][0]["content"])
-    csv_rows = list(csv.reader(io.StringIO(csv_bytes.decode("utf-8-sig"))))
-    assert csv_rows[0] == EMAIL_COLUMNS
-    assert csv_rows[4][5].startswith("'=")
+    xlsm_bytes = base64.b64decode(payload["attachment"][0]["content"])
+    with zipfile.ZipFile(io.BytesIO(xlsm_bytes)) as zout:
+        assert "xl/vbaProject.bin" in zout.namelist()
+    wb_out = openpyxl.load_workbook(io.BytesIO(xlsm_bytes), keep_vba=True)
+    ws_out = wb_out["companies"]
+    out_rows = [[c.value for c in r] for r in ws_out.iter_rows()]
+    wb_out.close()
 
-    xlsx_bytes = base64.b64decode(payload["attachment"][1]["content"])
-    wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), read_only=True)
-    ws = wb["Job Tracker"]
-    xlsx_rows = list(ws.iter_rows(values_only=True))
-    wb.close()
-    assert list(xlsx_rows[0]) == EMAIL_COLUMNS
-    assert str(xlsx_rows[4][5]).startswith("'=")
+    assert out_rows[0] == EMAIL_COLUMNS
+    assert len(out_rows) == 6  # 1 header + 5 jobs
+    assert str(out_rows[2][6]).startswith("'=")
 
 
 def test_empty_qualifying_jobs_sends_short_no_jobs_email(tmp_path, monkeypatch) -> None:
@@ -351,36 +328,14 @@ def test_empty_qualifying_jobs_sends_short_no_jobs_email(tmp_path, monkeypatch) 
     assert res["sent"] is True
     assert res["rows"] == []
     payload = brevo_session.payloads[0]
-    assert "No jobs met all the rules" in payload["htmlContent"]
+    assert "No jobs met the 7-day freshness rule" in payload["htmlContent"]
     assert "attachment" not in payload
 
 
-def test_load_company_rows_supports_xlsx_even_with_csv_extension(tmp_path) -> None:
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "Job Tracker"
-    ws.append(["Company Name", "Company Website Link", "Official Company E-mail"])
-    ws.append(["Globant", "https://www.globant.com", "info@globant.com"])
-    ws.append(["Thoughtworks", None, None])
-
-    fake_csv_path = tmp_path / "companies.csv"
-    wb.save(fake_csv_path)
-    wb.close()
-
-    loaded = load_company_rows(fake_csv_path)
-    assert loaded == [
-        {
-            "company_name": "Globant",
-            "website": "https://www.globant.com",
-            "official_email": "info@globant.com",
-        },
-        {"company_name": "Thoughtworks"},
-    ]
-
-
-def test_workspace_companies_csv_loads_all_50_companies() -> None:
-    repo_csv = Path(__file__).resolve().parent.parent / "companies.csv"
-    loaded = load_company_rows(repo_csv)
-    assert len(loaded) == 50
-    assert loaded[0]["company_name"] == "Globant"
-    assert loaded[-1]["company_name"] == "YASH Technologies"
+def test_workspace_companies_xlsm_loads_all_150_companies_and_preserves_vba() -> None:
+    loaded = load_company_rows(REPO_XLSM)
+    assert len(loaded) == 150
+    assert loaded[0]["company_name"] == "Thoughtworks"
+    assert loaded[-1]["company_name"] == "Accion Labs"
+    with zipfile.ZipFile(REPO_XLSM) as zf:
+        assert "xl/vbaProject.bin" in zf.namelist()

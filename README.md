@@ -8,36 +8,20 @@ Automated twice-daily job alert tool built with Python 3.12, GitHub Actions, Tav
 flowchart TD
   A["cron-job.org (07:10 and 22:10 IST)"] --> B["GitHub Actions workflow_dispatch"]
   B2["GitHub schedule backup (07:17 and 22:17 IST)"] --> B
-  B --> C["companies.csv (CSV or Excel) + cached state.json"]
-  C --> D["Company profile discovery (website, careers, official/HR emails)"]
+  B --> C["companies.xlsm (macro-enabled template) + cached state.json"]
+  C --> D["Free direct website/ATS probe + Tavily website fallback"]
   D --> E["Official job fetch (Greenhouse / Lever / Ashby / Workday / SmartRecruiters / JSON-LD)"]
-  E --> F["Filter: Priority 1-3 roles, Bangalore or Remote, <= 7 days (exact or date-only)"]
-  F --> G["Tavily Search (LinkedIn/Naukri confirm or board fallback; budgeted & cached)"]
-  G --> H["OpenAI gpt-6-luna (strict JSON schema: same opening?)"]
-  H --> I["Sort by Priority 1 -> 2 -> 3, newest first within each tier"]
-  I --> J["Brevo API v3: HTML table + CSV & Excel (.xlsx) attachments to Gmail"]
+  E --> F["7-day freshness filter + Priority 1/2/3/General ranking"]
+  F --> G["Tavily LinkedIn/Naukri fallback (time_range=week) when official feed is empty"]
+  G --> H["Brevo API v3: HTML table + populated macro-enabled companies.xlsm to Gmail"]
 ```
 
-## Target Job Roles & Priority Order
+## Input & Output Workbook (`companies.xlsm`)
 
-When `ROLE_KEYWORDS` is unset, the pipeline filters and ranks roles in this exact priority order (newest posted time first within each tier):
-
-- **Priority 1**: Power BI Developer, Tableau Developer, BI Engineer, Business Intelligence Engineer, Business Intelligence Analyst, Data Analyst, BI Analyst, Senior BI Analyst, SI BI Engineer, Senior BI Engineer
-- **Priority 2**: Senior Analytics Engineer, Analytics Engineer, Snowflake Analytics Engineer, Snowflake BI Engineer, Databricks BI Engineer, Microsoft Fabric BI Engineer, Microsoft Fabric Engineer, Microsoft Fabric Analytics Engineer
-- **Priority 3**: Senior Data Engineer, Data Engineer, Microsoft Fabric Data Engineer, Snowflake Data Engineer
-
-Set `ROLE_KEYWORDS` (comma-separated) in GitHub Repository Variables to override this default role filter.
-
-- **Official ATS & Fallback Sources**: Supports Greenhouse, Lever, Ashby, Workday CXS, SmartRecruiters, and `schema.org/JobPosting` JSON-LD, plus a `time_range="week"` LinkedIn/Naukri Tavily fallback when a company's career page returns 0 jobs.
-- **Resilient Inclusion Rules**: Keeps verified official-website jobs even if not yet indexed on LinkedIn/Naukri (`Job Posted Source = Website`), accepts date-only postings (`(time not listed)`), and records `"Not publicly listed"` when no company email is published on the site.
-
-## Output Columns (HTML Table, `.csv`, and `.xlsx` Attachments)
-
-Every qualifying job includes:
-- `Company Name`, `Company Website Link`, `Company Job Post (Website) Link`, `Company Job Post LinkedIn Link`, `Company Job Post Naukri Link`
-- `Job Role`, `Role Priority`, `Job Experience`, `Job Posted Source`
-- `Job Location`, `Job Posted Date & Time (IST)`, `Posted Within 24 Hours`
-- `Official Company E-mail`, `Direct HR E-mail`, `Job Posted Hours`
+- **Single macro-enabled template**: [companies.xlsm](companies.xlsm) (sheet `companies`, 150 target companies) is read directly as input and populated in-place in memory (`keep_vba=True`) as the email attachment — preserving all VBA macros (`vbaProject.bin`), formatting, and exact 14 columns:
+  `Company Name`, `Company Website Link`, `Company Job Post (Website) Link`, `Company Job Post LinkedIn Link`, `Company Job Post Naukri Link`, `Job Priority`, `Job Role`, `Job Posted Source`, `Job Location`, `Job Posted Date & Time (IST)`, `Posted Within 24 Hours`, `Official Company E-mail`, `Direct HR E-mail`, `Job Posted Hours`.
+- **Freshness-only filter**: Enforces **7-day freshness** (accepting exact timestamps, date-only postings, relative dates, and Tavily `time_range="week"` results) without discarding jobs for missing company emails, non-Bangalore cities, or broader role titles. Matching Priority 1–3 BI/Analytics/Data Engineering roles are ranked ahead of `General` roles.
+- Set `ROLE_KEYWORDS` (comma-separated) in GitHub Repository Variables if you ever want an explicit keyword filter.
 
 ## Setup
 
@@ -54,16 +38,13 @@ Push this folder to a private GitHub repository on `main`, then open **Settings 
   - `TAVILY_API_KEY`
   - `BREVO_API_KEY`
   - `SENDER_EMAIL` (or `SMTP_USER`, your verified Brevo sender)
-  - `TO_EMAIL` (your Gmail address; can also be set in Variables)
+  - `TO_EMAIL` (optional; defaults to `dheeraj8428@gmail.com`)
 - **Variables (optional)**:
-  - `ROLE_KEYWORDS` (overrides default Priority 1–3 role filter when set)
+  - `ROLE_KEYWORDS` (optional comma-separated keyword filter; unset = include all roles)
   - `OPENAI_MODEL` (defaults to `gpt-6-luna`)
   - `TAVILY_BUDGET` (defaults to `15`)
 
-### 3. Input List (`companies.csv`)
-[companies.csv](companies.csv) currently holds 50 target companies. Both UTF-8 `.csv` and `.xlsx` workbooks (`Job Tracker` sheet) are supported if you edit in Excel. With 50 companies and `TAVILY_BUDGET=15`, initial website discovery caches progressively in `state.json` across runs (or you can pre-fill `website` in `companies.csv` or increase `TAVILY_BUDGET`).
-
-### 4. Exact-Time Trigger on `cron-job.org`
+### 3. Exact-Time Trigger on `cron-job.org`
 Create a fine-grained GitHub PAT scoped to this repository with **Actions: Read and write**, then create two daily `Asia/Kolkata` jobs at `07:10` and `22:10`:
 
 - **URL**: `https://api.github.com/repos/OWNER/REPO/actions/workflows/job-alert.yml/dispatches`
@@ -90,4 +71,4 @@ python -m pytest -v
 | `401` from Brevo | Confirm you used a Brevo API key (not SMTP key) and disabled Authorised IPs blocking. |
 | `401`, `403`, or `404` from `cron-job.org` | Check PAT expiry, repository scope, `Actions: Read and write` permission, and workflow filename. |
 | Run succeeds, no email sent | Check logs for `Already sent for this slot`; use `workflow_dispatch` with `force=true` to test again. |
-| Email says no qualifying jobs | Check `SKIP` lines in the Actions log; add `website`, `careers`, or `official_email` in `companies.csv` if discovery failed or Tavily budget ran out. |
+| Email says no qualifying jobs | Check `SKIP` lines in the Actions log; increase `TAVILY_BUDGET` or fill `Company Website Link` in `companies.xlsm`. |

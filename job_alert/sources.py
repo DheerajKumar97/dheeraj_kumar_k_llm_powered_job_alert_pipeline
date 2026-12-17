@@ -164,6 +164,51 @@ def _pick_best_careers_link(soup: BeautifulSoup, base_url: str, company_domain: 
     return best[1] if best[0] > 0 else None
 
 
+_COMPANY_SUFFIX_RE = re.compile(
+    r"\b(?:technologies|technology|software|solutions|systems|analytics|labs|tech|consulting|services|india|pvt|ltd|inc|corp)\b",
+    re.I,
+)
+
+
+def _company_slugs(company_name: str) -> list[str]:
+    """Generate clean lowercase URL/ATS slugs for a company name."""
+    base_name = company_name.split("|")[0].split("/")[0].split("(")[0].strip()
+    variants = [base_name]
+    stripped = _COMPANY_SUFFIX_RE.sub(" ", base_name).strip()
+    if stripped and stripped.lower() != base_name.lower():
+        variants.append(stripped)
+
+    slugs: list[str] = []
+    for variant in variants:
+        tokens = re.findall(r"[a-z0-9]+", variant.lower())
+        if not tokens:
+            continue
+        compact = "".join(tokens)
+        hyphen = "-".join(tokens)
+        for cand in (compact, hyphen):
+            if cand and cand not in slugs:
+                slugs.append(cand)
+    return slugs[:4]
+
+
+def _direct_website_probe(company_name: str, http_client: HttpClient) -> Optional[str]:
+    """Try common www.<slug>.com URLs directly before spending a Tavily credit."""
+    tokens = [t for t in re.findall(r"[a-z0-9]+", company_name.lower()) if len(t) >= 3]
+    primary = tokens[0] if tokens else ""
+    for slug in _company_slugs(company_name)[:2]:
+        url = f"https://www.{slug}.com"
+        resp = http_client.get(url)
+        if not resp:
+            continue
+        snippet = (resp.text or "")[:5000].lower()
+        if not primary or primary in snippet or primary in resp.url.lower():
+            parsed = urlparse(resp.url)
+            if parsed.netloc:
+                return f"https://{parsed.netloc}"
+            return url
+    return None
+
+
 def discover_company_profile(
     row: dict[str, str],
     state_store: StateStore,
@@ -187,18 +232,20 @@ def discover_company_profile(
             profile[key] = cleaned
 
     if not profile.get("website"):
-        results = tavily_client.search(f"{name} official website", now)
-        if not results:
-            return None
-        website = pick_official_website_deterministically(name, results)
+        website = _direct_website_probe(name, http_client)
+        if not website:
+            results = tavily_client.search(f"{name} official website", now)
+            if not results:
+                return None
+            website = pick_official_website_deterministically(name, results)
         if not website:
             return None
         profile["website"] = website
 
-    if not profile.get("careers") or not profile.get("official_email"):
+    if not profile.get("probed") and (not profile.get("careers") or not profile.get("official_email")):
         parsed_site = urlparse(profile["website"])
         domain = parsed_site.netloc.lower().removeprefix("www.")
-        probe_paths = ("", "/careers", "/jobs", "/contact", "/contact-us", "/about")
+        probe_paths = ("", "/careers", "/contact")
         urls = [urljoin(profile["website"].rstrip("/") + "/", p.lstrip("/")) for p in probe_paths]
 
         emails: set[str] = set()
@@ -221,6 +268,7 @@ def discover_company_profile(
             profile["hr_email"] = hr_emails[0]
         if not profile.get("official_email") and emails:
             profile["official_email"] = (general_emails or hr_emails or sorted(emails))[0]
+        profile["probed"] = "1"
 
     state_store.set_company(name, profile)
     return profile
@@ -312,162 +360,218 @@ def extract_schema_org_jobs(html_text: str, page_url: str) -> list[dict[str, Any
     return jobs
 
 
-def fetch_official_jobs(profile: dict[str, str], http_client: HttpClient) -> list[dict[str, Any]]:
-    """Fetch open jobs from Greenhouse, Lever, Ashby, or schema.org JobPosting fallback."""
-    target_url = profile.get("careers") or profile["website"]
-    resp = http_client.get(target_url)
-    haystack = f"{target_url} {resp.url} {resp.text}" if resp else target_url
-
-    if m := _ATS_PATTERNS["greenhouse"].search(haystack):
-        board = m.group(1)
-        api_resp = http_client.get(f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs?content=true")
+def _fetch_ats_board(
+    kind: str,
+    identifier: str,
+    http_client: HttpClient,
+) -> Optional[list[dict[str, Any]]]:
+    """Fetch normalized jobs from a single public ATS endpoint."""
+    if kind == "greenhouse":
+        api_resp = http_client.get(f"https://boards-api.greenhouse.io/v1/boards/{identifier}/jobs?content=true")
         if api_resp is None:
-            api_resp = http_client.get(f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs")
-        if api_resp:
-            data = api_resp.json().get("jobs", [])
-            return [
-                {
-                    "title": j.get("title", ""),
-                    "location": (j.get("location") or {}).get("name", ""),
-                    "url": j.get("absolute_url", ""),
-                    "posted": j.get("first_published"),
-                    "experience": extract_experience_level(
-                        j.get("title", ""),
-                        j.get("content") or "",
-                    ),
-                }
-                for j in data
-                if isinstance(j, dict)
+            api_resp = http_client.get(f"https://boards-api.greenhouse.io/v1/boards/{identifier}/jobs")
+        if not api_resp:
+            return None
+        data = api_resp.json().get("jobs", [])
+        if not isinstance(data, list):
+            return None
+        return [
+            {
+                "title": j.get("title", ""),
+                "location": (j.get("location") or {}).get("name", ""),
+                "url": j.get("absolute_url", ""),
+                "posted": j.get("first_published"),
+                "experience": extract_experience_level(j.get("title", ""), j.get("content") or ""),
+            }
+            for j in data
+            if isinstance(j, dict)
+        ]
+
+    if kind == "lever":
+        api_resp = http_client.get(f"https://api.lever.co/v0/postings/{identifier}?mode=json")
+        if not api_resp:
+            return None
+        data = api_resp.json()
+        if not isinstance(data, list):
+            return None
+        results: list[dict[str, Any]] = []
+        for j in data:
+            if not isinstance(j, dict):
+                continue
+            cats = j.get("categories") or {}
+            loc = cats.get("location") or ""
+            if not loc and isinstance(cats.get("allLocations"), list):
+                loc = ", ".join(str(x) for x in cats["allLocations"] if x)
+            workplace = j.get("workplaceType") or ""
+            list_parts = [
+                f"{item.get('text', '')} {item.get('content', '')}"
+                for item in (j.get("lists") or [])
+                if isinstance(item, dict)
             ]
+            desc = " ".join(
+                part
+                for part in [
+                    j.get("descriptionPlain") or j.get("description") or "",
+                    j.get("additionalPlain") or j.get("additional") or "",
+                    *list_parts,
+                ]
+                if part
+            )
+            title = j.get("text", "")
+            results.append(
+                {
+                    "title": title,
+                    "location": f"{loc} {workplace}".strip(),
+                    "url": j.get("hostedUrl", ""),
+                    "posted": j.get("createdAt"),
+                    "experience": extract_experience_level(title, desc),
+                }
+            )
+        return results
 
-    if m := _ATS_PATTERNS["lever"].search(haystack):
-        site = m.group(1)
-        api_resp = http_client.get(f"https://api.lever.co/v0/postings/{site}?mode=json")
-        if api_resp:
-            data = api_resp.json()
-            if isinstance(data, list):
-                results: list[dict[str, Any]] = []
-                for j in data:
-                    if not isinstance(j, dict):
-                        continue
-                    cats = j.get("categories") or {}
-                    loc = cats.get("location") or ""
-                    if not loc and isinstance(cats.get("allLocations"), list):
-                        loc = ", ".join(str(x) for x in cats["allLocations"] if x)
-                    workplace = j.get("workplaceType") or ""
-                    list_parts = [
-                        f"{item.get('text', '')} {item.get('content', '')}"
-                        for item in (j.get("lists") or [])
-                        if isinstance(item, dict)
-                    ]
-                    desc = " ".join(
-                        part
-                        for part in [
-                            j.get("descriptionPlain") or j.get("description") or "",
-                            j.get("additionalPlain") or j.get("additional") or "",
-                            *list_parts,
-                        ]
-                        if part
-                    )
-                    title = j.get("text", "")
-                    results.append(
-                        {
-                            "title": title,
-                            "location": f"{loc} {workplace}".strip(),
-                            "url": j.get("hostedUrl", ""),
-                            "posted": j.get("createdAt"),
-                            "experience": extract_experience_level(title, desc),
-                        }
-                    )
-                return results
+    if kind == "ashby":
+        api_resp = http_client.get(f"https://api.ashbyhq.com/posting-api/job-board/{identifier}")
+        if not api_resp:
+            return None
+        data = api_resp.json().get("jobs", [])
+        if not isinstance(data, list):
+            return None
+        results = []
+        for j in data:
+            if not isinstance(j, dict):
+                continue
+            loc = j.get("location") or ""
+            if j.get("isRemote") or str(j.get("workplaceType", "")).lower() == "remote":
+                loc = f"{loc} Remote".strip()
+            title = j.get("title", "")
+            desc = j.get("descriptionPlain") or j.get("descriptionHtml") or ""
+            results.append(
+                {
+                    "title": title,
+                    "location": loc,
+                    "url": j.get("jobUrl", ""),
+                    "posted": j.get("publishedAt"),
+                    "experience": extract_experience_level(title, desc),
+                }
+            )
+        return results
 
-    if m := _ATS_PATTERNS["ashby"].search(haystack):
-        board = m.group(1)
-        api_resp = http_client.get(f"https://api.ashbyhq.com/posting-api/job-board/{board}")
-        if api_resp:
-            data = api_resp.json().get("jobs", [])
-            results = []
-            for j in data:
-                if not isinstance(j, dict):
-                    continue
-                loc = j.get("location") or ""
-                if j.get("isRemote") or str(j.get("workplaceType", "")).lower() == "remote":
-                    loc = f"{loc} Remote".strip()
-                title = j.get("title", "")
-                desc = j.get("descriptionPlain") or j.get("descriptionHtml") or ""
-                results.append(
-                    {
-                        "title": title,
-                        "location": loc,
-                        "url": j.get("jobUrl", ""),
-                        "posted": j.get("publishedAt"),
-                        "experience": extract_experience_level(title, desc),
-                    }
-                )
-            return results
-
-    if m := _ATS_PATTERNS["smartrecruiters"].search(haystack):
-        company_id = m.group(1)
+    if kind == "smartrecruiters":
         api_resp = http_client.get(
-            f"https://api.smartrecruiters.com/v1/companies/{company_id}/postings?limit=100"
+            f"https://api.smartrecruiters.com/v1/companies/{identifier}/postings?limit=100"
         )
-        if api_resp:
-            data = api_resp.json().get("content", [])
-            results = []
-            for j in data:
-                if not isinstance(j, dict):
-                    continue
-                loc_obj = j.get("location") or {}
-                city = (loc_obj.get("city") or "").strip()
-                region = (loc_obj.get("region") or "").strip()
-                country = (loc_obj.get("country") or "").strip().lower()
-                country_label = "India" if country == "in" else country
-                loc_parts = [p for p in (city, region, country_label) if p]
-                if loc_obj.get("remote"):
-                    loc_parts.append("Remote")
-                title = j.get("name") or ""
-                exp_obj = j.get("experienceLevel") or {}
-                exp_label = exp_obj.get("label") if isinstance(exp_obj, dict) else ""
-                job_id = j.get("id") or ""
-                job_url = f"https://jobs.smartrecruiters.com/{company_id}/{job_id}" if job_id else ""
-                results.append(
-                    {
-                        "title": title,
-                        "location": ", ".join(loc_parts),
-                        "url": job_url,
-                        "posted": j.get("releasedDate"),
-                        "experience": extract_experience_level(title, str(exp_label or "")),
-                    }
-                )
-            return results
+        if not api_resp:
+            return None
+        data = api_resp.json().get("content", [])
+        if not isinstance(data, list):
+            return None
+        results = []
+        for j in data:
+            if not isinstance(j, dict):
+                continue
+            loc_obj = j.get("location") or {}
+            city = (loc_obj.get("city") or "").strip()
+            region = (loc_obj.get("region") or "").strip()
+            country = (loc_obj.get("country") or "").strip().lower()
+            country_label = "India" if country == "in" else country
+            loc_parts = [p for p in (city, region, country_label) if p]
+            if loc_obj.get("remote"):
+                loc_parts.append("Remote")
+            title = j.get("name") or ""
+            exp_obj = j.get("experienceLevel") or {}
+            exp_label = exp_obj.get("label") if isinstance(exp_obj, dict) else ""
+            job_id = j.get("id") or ""
+            job_url = f"https://jobs.smartrecruiters.com/{identifier}/{job_id}" if job_id else ""
+            results.append(
+                {
+                    "title": title,
+                    "location": ", ".join(loc_parts),
+                    "url": job_url,
+                    "posted": j.get("releasedDate"),
+                    "experience": extract_experience_level(title, str(exp_label or "")),
+                }
+            )
+        return results
 
-    if m := _ATS_PATTERNS["workday"].search(haystack):
-        tenant, wd_num, site = m.group(1), m.group(2), m.group(3)
+    if kind == "workday":
+        parts = identifier.split("|", 2)
+        if len(parts) != 3:
+            return None
+        tenant, wd_num, site = parts
         base_host = f"https://{tenant}.{wd_num}.myworkdayjobs.com"
         api_resp = http_client.post(
             f"{base_host}/wday/cxs/{tenant}/{site}/jobs",
             json={"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": ""},
             headers={"Content-Type": "application/json", "Accept": "application/json"},
         )
-        if api_resp:
-            data = api_resp.json().get("jobPostings", [])
-            results = []
-            for j in data:
-                if not isinstance(j, dict):
-                    continue
-                title = j.get("title") or ""
-                ext_path = j.get("externalPath") or ""
-                job_url = f"{base_host}/en-US/{site}{ext_path}" if ext_path else ""
-                results.append(
-                    {
-                        "title": title,
-                        "location": j.get("locationsText") or "",
-                        "url": job_url,
-                        "posted": j.get("postedOn"),
-                        "experience": extract_experience_level(title),
-                    }
-                )
-            return results
+        if not api_resp:
+            return None
+        data = api_resp.json().get("jobPostings", [])
+        if not isinstance(data, list):
+            return None
+        results = []
+        for j in data:
+            if not isinstance(j, dict):
+                continue
+            title = j.get("title") or ""
+            ext_path = j.get("externalPath") or ""
+            job_url = f"{base_host}/en-US/{site}{ext_path}" if ext_path else ""
+            results.append(
+                {
+                    "title": title,
+                    "location": j.get("locationsText") or "",
+                    "url": job_url,
+                    "posted": j.get("postedOn"),
+                    "experience": extract_experience_level(title),
+                }
+            )
+        return results
+
+    return None
+
+
+def fetch_official_jobs(
+    profile: dict[str, str],
+    http_client: HttpClient,
+    company_name: str = "",
+) -> list[dict[str, Any]]:
+    """Fetch open jobs via cached ATS, page ATS detection, direct ATS slug probe, or JSON-LD."""
+    cached_ats = (profile.get("ats_board") or "").strip()
+    if cached_ats and ":" in cached_ats and cached_ats != "none":
+        kind, _, ident = cached_ats.partition(":")
+        fetched = _fetch_ats_board(kind, ident, http_client)
+        if fetched is not None:
+            return fetched
+
+    target_url = profile.get("careers") or profile["website"]
+    resp = http_client.get(target_url)
+    haystack = f"{target_url} {resp.url} {resp.text}" if resp else target_url
+
+    for kind in ("greenhouse", "lever", "ashby", "smartrecruiters"):
+        if m := _ATS_PATTERNS[kind].search(haystack):
+            ident = m.group(1)
+            fetched = _fetch_ats_board(kind, ident, http_client)
+            if fetched is not None:
+                profile["ats_board"] = f"{kind}:{ident}"
+                return fetched
+
+    if m := _ATS_PATTERNS["workday"].search(haystack):
+        ident = f"{m.group(1)}|{m.group(2)}|{m.group(3)}"
+        fetched = _fetch_ats_board("workday", ident, http_client)
+        if fetched is not None:
+            profile["ats_board"] = f"workday:{ident}"
+            return fetched
+
+    # Direct free public ATS slug probing when careers page didn't expose an ATS link
+    probe_name = company_name or profile.get("company_name") or ""
+    if probe_name and cached_ats != "none":
+        for slug in _company_slugs(probe_name)[:2]:
+            for kind in ("greenhouse", "lever", "ashby", "smartrecruiters"):
+                fetched = _fetch_ats_board(kind, slug, http_client)
+                if fetched:
+                    profile["ats_board"] = f"{kind}:{slug}"
+                    return fetched
+        profile["ats_board"] = "none"
 
     if not resp:
         return []
@@ -581,16 +685,19 @@ def _clean_board_title(raw_title: str, company_name: str) -> str:
     return cleaned.strip() or raw_title.strip()
 
 
-def _extract_board_location(combined_text: str) -> str:
-    if re.search(r"\b(?:bangalore|bengaluru)\b", combined_text, re.I):
+def _extract_board_location(raw_title: str, snippet: str) -> str:
+    combined = f"{raw_title} {snippet}"
+    if re.search(r"\b(?:bangalore|bengaluru)\b", combined, re.I):
         return "Bangalore"
     if re.search(
         r"\b(?:remote\s*(?:-|–|\(|in)?\s*india|india\s*(?:-|–|\()?remote|work\s+from\s+home)\b",
-        combined_text,
+        combined,
         re.I,
     ):
-        return "Remote - India"
-    return ""
+        return "Remote"
+    if m := re.search(r"\bin\s+([A-Z][a-zA-Z\s,.-]{2,40}?)(?:\s*\||$)", raw_title):
+        return m.group(1).strip(" ,.-")
+    return "Not specified"
 
 
 def search_board_fallback_jobs(
@@ -598,17 +705,12 @@ def search_board_fallback_jobs(
     tavily_client: TavilyClient,
     now: datetime,
 ) -> list[dict[str, Any]]:
-    """Fallback: search LinkedIn/Naukri via Tavily (time_range='week') for target roles."""
-    query = (
-        f'"{company_name}" '
-        '("Power BI" OR "Tableau" OR "BI Engineer" OR "BI Analyst" OR '
-        '"Data Analyst" OR "Analytics Engineer" OR "Data Engineer") '
-        '("Bangalore" OR "Bengaluru" OR "Remote")'
-    )
+    """Fallback: search LinkedIn/Naukri via Tavily (time_range='week') with clean natural query."""
+    query = f"{company_name} careers job opening"
     results = tavily_client.search(
         query,
         now,
-        domains=["linkedin.com", "naukri.com"],
+        domains=["linkedin.com/jobs/view", "naukri.com"],
         time_range="week",
     )
     if not results:
@@ -639,7 +741,7 @@ def search_board_fallback_jobs(
             continue
 
         clean_title = _clean_board_title(raw_title, company_name)
-        location = _extract_board_location(f"{raw_title} {snippet}")
+        location = _extract_board_location(raw_title, snippet)
 
         posted: Any = item.get("published_date")
         if not posted:
@@ -652,6 +754,7 @@ def search_board_fallback_jobs(
                 "location": location,
                 "url": url,
                 "posted": posted,
+                "within_week_hint": posted is None,
                 "experience": extract_experience_level(clean_title, snippet),
                 "is_website_job": False,
                 "source_board": source,

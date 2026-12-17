@@ -18,9 +18,8 @@ EMAIL_COLUMNS = [
     "Company Job Post (Website) Link",
     "Company Job Post LinkedIn Link",
     "Company Job Post Naukri Link",
+    "Job Priority",
     "Job Role",
-    "Role Priority",
-    "Job Experience",
     "Job Posted Source",
     "Job Location",
     "Job Posted Date & Time (IST)",
@@ -40,7 +39,6 @@ PRIORITY_ROLES: dict[int, tuple[str, ...]] = {
         "Data Analyst",
         "BI Analyst",
         "Senior BI Analyst",
-        "SI BI Engineer",
         "Senior BI Engineer",
     ),
     2: (
@@ -158,7 +156,7 @@ def format_role_priority(priority: Optional[int]) -> str:
     """Format numeric role priority for output columns."""
     if priority in (1, 2, 3):
         return f"Priority {priority}"
-    return "Matched"
+    return "General"
 
 
 def extract_experience_level(
@@ -320,19 +318,22 @@ def evaluate_job(
     max_age_days: int = 7,
     role_keywords: Sequence[str] = (),
 ) -> tuple[bool, Optional[str], Optional[int], Optional[str]]:
-    """Evaluate a job against location, date/time, 7-day window, and role rules."""
+    """Evaluate a job enforcing 7-day freshness (and optional explicit role_keywords)."""
     title = (job.get("title") or "").strip()
     url = (job.get("url") or "").strip()
     if not title or not url:
         return False, None, None, "missing title or url"
 
     raw_loc = job.get("location")
-    location_label = normalize_location(raw_loc if isinstance(raw_loc, str) else "")
-    if not location_label:
-        return False, None, None, f"location mismatch ({raw_loc!r})"
+    loc_str = raw_loc.strip() if isinstance(raw_loc, str) else ""
+    location_label = normalize_location(loc_str) or loc_str or "Not specified"
 
+    now_ist = now.astimezone(IST) if now.tzinfo else now.replace(tzinfo=IST)
     raw_posted = job.get("posted")
-    if isinstance(raw_posted, datetime):
+    if raw_posted is None and job.get("within_week_hint"):
+        posted = now_ist
+        is_exact_time = False
+    elif isinstance(raw_posted, datetime):
         posted = raw_posted.astimezone(IST) if raw_posted.tzinfo else None
         is_exact_time = bool(job.get("is_exact_time", True))
     else:
@@ -341,7 +342,6 @@ def evaluate_job(
     if posted is None:
         return False, None, None, "missing or unparseable posted date"
 
-    now_ist = now.astimezone(IST) if now.tzinfo else now.replace(tzinfo=IST)
     if is_exact_time:
         delta = now_ist - posted
         if delta < timedelta(0):
@@ -356,9 +356,10 @@ def evaluate_job(
             return False, None, None, f"older than {max_age_days} days"
 
     role_priority, _ = match_role_priority(title, role_keywords)
+    if role_keywords and role_priority is None:
+        return False, None, None, "role keywords mismatch"
     if role_priority is None:
-        msg = "role keywords mismatch" if role_keywords else "role mismatch (not in target Priority 1-3 roles)"
-        return False, None, None, msg
+        role_priority = 99
 
     return True, location_label, role_priority, None
 
@@ -367,8 +368,11 @@ def is_within_24_hours(
     posted: datetime,
     now: datetime,
     is_exact_time: bool = True,
+    date_not_listed: bool = False,
 ) -> bool:
     """Return True when posted is within 24 hours (or today/yesterday for date-only)."""
+    if date_not_listed:
+        return False
     now_ist = now.astimezone(IST) if now.tzinfo else now.replace(tzinfo=IST)
     posted_ist = posted.astimezone(IST) if posted.tzinfo else posted.replace(tzinfo=IST)
     if not is_exact_time:
@@ -377,8 +381,14 @@ def is_within_24_hours(
     return timedelta(0) <= delta <= timedelta(hours=24)
 
 
-def format_posted_ist(posted: datetime, is_exact_time: bool = True) -> str:
-    """Format an aware datetime in IST for email/CSV/Excel output."""
+def format_posted_ist(
+    posted: datetime,
+    is_exact_time: bool = True,
+    date_not_listed: bool = False,
+) -> str:
+    """Format an aware datetime in IST for email/Excel output."""
+    if date_not_listed:
+        return "Within last 7 days (date not listed)"
     posted_ist = posted.astimezone(IST) if posted.tzinfo else posted.replace(tzinfo=IST)
     if not is_exact_time:
         return f"{posted_ist.strftime('%d %b %Y')} (time not listed)"
@@ -389,8 +399,11 @@ def format_relative_posted(
     posted: datetime,
     now: datetime,
     is_exact_time: bool = True,
+    date_not_listed: bool = False,
 ) -> str:
     """Format relative age in hours or days."""
+    if date_not_listed:
+        return "Within last 7 days"
     now_ist = now.astimezone(IST) if now.tzinfo else now.replace(tzinfo=IST)
     posted_ist = posted.astimezone(IST) if posted.tzinfo else posted.replace(tzinfo=IST)
     if not is_exact_time:

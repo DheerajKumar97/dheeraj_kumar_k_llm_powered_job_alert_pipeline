@@ -94,7 +94,7 @@ class TestRolesAndExperience:
 
     def test_role_keywords_override(self) -> None:
         assert match_role_priority("Python Backend Developer", ("python",))[0] == 99
-        assert format_role_priority(99) == "Matched"
+        assert format_role_priority(99) == "General"
         assert format_role_priority(1) == "Priority 1"
         assert match_role_priority("Data Analyst", ("python",)) == (None, None)
 
@@ -234,17 +234,47 @@ class TestDateTimeAndInclusion:
         assert ok_future is False
         assert "future" in (reason_future or "")
 
-        ok_role, _, _, reason_role = evaluate_job(
+        ok_other_loc, loc_other, prio_other, reason_other = evaluate_job(
             {
-                "title": "Frontend Engineer",
+                "title": "Software Engineer",
                 "url": "https://example.com/jobs/4",
-                "location": "Remote - India",
+                "location": "Mumbai, India",
                 "posted": (now - timedelta(hours=2)).isoformat(),
             },
             now=now,
         )
-        assert ok_role is False
-        assert "Priority 1-3" in (reason_role or "")
+        assert ok_other_loc is True
+        assert loc_other == "Mumbai, India"
+        assert prio_other == 99
+        assert reason_other is None
+
+        ok_hint, loc_hint, prio_hint, reason_hint = evaluate_job(
+            {
+                "title": "Power BI Developer",
+                "url": "https://www.linkedin.com/jobs/view/777",
+                "location": "",
+                "posted": None,
+                "within_week_hint": True,
+            },
+            now=now,
+        )
+        assert ok_hint is True
+        assert loc_hint == "Not specified"
+        assert prio_hint == 1
+        assert reason_hint is None
+
+        ok_kw, _, _, reason_kw = evaluate_job(
+            {
+                "title": "Frontend Engineer",
+                "url": "https://example.com/jobs/5",
+                "location": "Remote - India",
+                "posted": (now - timedelta(hours=2)).isoformat(),
+            },
+            now=now,
+            role_keywords=("python",),
+        )
+        assert ok_kw is False
+        assert "role keywords" in (reason_kw or "")
 
     def test_within_24_hours_and_formatting(self) -> None:
         now = datetime(2026, 12, 17, 10, 0, tzinfo=IST)
@@ -263,6 +293,9 @@ class TestDateTimeAndInclusion:
         assert format_relative_posted(p_date_only, now, is_exact_time=False) == "1 day ago"
         assert format_posted_ist(p_3h) == "17 Dec 2026, 07:00 AM"
         assert format_posted_ist(p_date_only, is_exact_time=False) == "16 Dec 2026 (time not listed)"
+        assert format_posted_ist(now, date_not_listed=True) == "Within last 7 days (date not listed)"
+        assert is_within_24_hours(now, now, date_not_listed=True) is False
+        assert format_relative_posted(now, now, date_not_listed=True) == "Within last 7 days"
 
     def test_sort_jobs_newest_first_and_by_priority(self) -> None:
         t1 = datetime(2026, 12, 15, 9, 0, tzinfo=IST)
@@ -291,9 +324,8 @@ class TestSanitizationAndState:
             "Company Job Post (Website) Link",
             "Company Job Post LinkedIn Link",
             "Company Job Post Naukri Link",
+            "Job Priority",
             "Job Role",
-            "Role Priority",
-            "Job Experience",
             "Job Posted Source",
             "Job Location",
             "Job Posted Date & Time (IST)",

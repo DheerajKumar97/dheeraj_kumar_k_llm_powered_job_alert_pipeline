@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import base64
-import csv
 from datetime import datetime
 import html
 import io
 import json
 import os
+from pathlib import Path
 from typing import Any, Optional
 
 from openai import OpenAI
 import openpyxl
-from openpyxl.styles import Font
 import requests
 
 from job_alert.config import IST
@@ -24,7 +23,7 @@ from job_alert.state import StateStore
 class HttpClient:
     """Thin HTTP GET/POST wrapper with consistent timeout, User-Agent, and error handling."""
 
-    def __init__(self, session: Optional[Any] = None, timeout: int = 8) -> None:
+    def __init__(self, session: Optional[Any] = None, timeout: int = 5) -> None:
         self._session = session or requests
         self._timeout = timeout
 
@@ -201,7 +200,7 @@ class OpenAIMatcher:
 
 
 class BrevoClient:
-    """Brevo transactional email API v3 client for sending HTML + CSV/XLSX job alerts."""
+    """Brevo transactional email API v3 client for sending HTML + macro-enabled XLSM alerts."""
 
     SEND_URL = "https://api.brevo.com/v3/smtp/email"
     DEFAULT_TO_EMAIL = "dheeraj8428@gmail.com"
@@ -210,30 +209,33 @@ class BrevoClient:
         self._session = session or requests
 
     @staticmethod
-    def build_xlsx_bytes(rows: list[list[str]]) -> bytes:
-        """Build an Excel (.xlsx) workbook with sanitized cells and frozen headers."""
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.title = "Job Tracker"
-        ws.append(EMAIL_COLUMNS)
-        bold = Font(bold=True)
-        for cell in ws[1]:
-            cell.font = bold
+    def build_xlsm_bytes(
+        rows: list[list[str]],
+        template_path: str | Path = "companies.xlsm",
+    ) -> bytes:
+        """Populate the existing macro-enabled companies.xlsm template without recreating it."""
+        wb = openpyxl.load_workbook(template_path, keep_vba=True)
+        try:
+            ws = wb["companies"] if "companies" in wb.sheetnames else wb.active
+            col_count = max(ws.max_column, len(EMAIL_COLUMNS))
 
-        for row in rows:
-            ws.append([sanitize_csv_cell(v) for v in row])
+            # Clear existing rows below header without destroying formatting or VBA macros
+            if ws.max_row > 1:
+                for r_idx in range(2, ws.max_row + 1):
+                    for c_idx in range(1, col_count + 1):
+                        ws.cell(row=r_idx, column=c_idx).value = None
+                if ws.max_row > len(rows) + 1:
+                    ws.delete_rows(len(rows) + 2, ws.max_row - (len(rows) + 1))
 
-        ws.freeze_panes = "A2"
-        ws.auto_filter.ref = ws.dimensions
-        for col_cells in ws.columns:
-            col_letter = col_cells[0].column_letter
-            max_len = max(len(str(c.value or "")) for c in col_cells)
-            ws.column_dimensions[col_letter].width = min(max(max_len + 4, 14), 48)
+            for row_offset, row in enumerate(rows, start=2):
+                for col_idx, val in enumerate(row, start=1):
+                    ws.cell(row=row_offset, column=col_idx).value = sanitize_csv_cell(val)
 
-        out = io.BytesIO()
-        wb.save(out)
-        wb.close()
-        return out.getvalue()
+            out = io.BytesIO()
+            wb.save(out)
+            return out.getvalue()
+        finally:
+            wb.close()
 
     def build_email_payload(
         self,
@@ -241,8 +243,9 @@ class BrevoClient:
         now: datetime,
         sender_email: str,
         to_email: str,
+        template_path: str | Path = "companies.xlsm",
     ) -> dict[str, Any]:
-        """Construct the Brevo v3 /smtp/email JSON payload."""
+        """Construct the Brevo v3 /smtp/email JSON payload with companies.xlsm attachment."""
         now_ist = now.astimezone(IST) if now.tzinfo else now.replace(tzinfo=IST)
         if rows:
             headers_html = "".join(f"<th>{html.escape(col)}</th>" for col in EMAIL_COLUMNS)
@@ -259,7 +262,7 @@ class BrevoClient:
             )
             subject = f"Job Alert: {len(rows)} jobs, {now_ist:%d %b %I:%M %p} IST"
         else:
-            html_content = "<p>No jobs met all the rules in this run.</p>"
+            html_content = "<p>No jobs met the 7-day freshness rule in this run.</p>"
             subject = f"Job Alert: No qualifying jobs, {now_ist:%d %b %I:%M %p} IST"
 
         payload: dict[str, Any] = {
@@ -270,26 +273,24 @@ class BrevoClient:
         }
 
         if rows:
-            buf = io.StringIO()
-            safe_rows = [[sanitize_csv_cell(v) for v in row] for row in rows]
-            csv.writer(buf).writerows([EMAIL_COLUMNS] + safe_rows)
-            encoded_csv = base64.b64encode(buf.getvalue().encode("utf-8-sig")).decode("ascii")
-            encoded_xlsx = base64.b64encode(self.build_xlsx_bytes(rows)).decode("ascii")
-            stamp = f"{now_ist:%Y%m%d_%H%M}"
+            encoded_xlsm = base64.b64encode(
+                self.build_xlsm_bytes(rows, template_path=template_path)
+            ).decode("ascii")
             payload["attachment"] = [
                 {
-                    "name": f"jobs_{stamp}.csv",
-                    "content": encoded_csv,
-                },
-                {
-                    "name": f"jobs_{stamp}.xlsx",
-                    "content": encoded_xlsx,
-                },
+                    "name": "companies.xlsm",
+                    "content": encoded_xlsm,
+                }
             ]
 
         return payload
 
-    def send(self, rows: list[list[str]], now: datetime) -> None:
+    def send(
+        self,
+        rows: list[list[str]],
+        now: datetime,
+        template_path: str | Path = "companies.xlsm",
+    ) -> None:
         """Send the job alert email via Brevo API v3."""
         sender_email = (os.getenv("SENDER_EMAIL") or os.getenv("SMTP_USER") or "").strip()
         to_email = (os.getenv("TO_EMAIL") or self.DEFAULT_TO_EMAIL).strip()
@@ -300,7 +301,13 @@ class BrevoClient:
         if not api_key:
             raise ValueError("Missing Brevo API key: set BREVO_API_KEY.")
 
-        payload = self.build_email_payload(rows, now, sender_email, to_email)
+        payload = self.build_email_payload(
+            rows,
+            now,
+            sender_email,
+            to_email,
+            template_path=template_path,
+        )
         resp = self._session.post(
             self.SEND_URL,
             json=payload,

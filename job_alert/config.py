@@ -22,7 +22,7 @@ class Config:
     max_jobs_per_company: int = 5
     force: bool = False
     state_path: str = "state.json"
-    companies_path: str = "companies.csv"
+    companies_path: str = "companies.xlsm"
     now: Optional[datetime] = None
 
     def effective_now(self) -> datetime:
@@ -53,11 +53,13 @@ class Config:
 
         raw_force = (os.getenv("FORCE") or "").strip().lower()
         force = raw_force in {"true", "1", "yes"}
+        companies_path = (os.getenv("COMPANIES_PATH") or "companies.xlsm").strip()
 
         return cls(
             openai_model=raw_model,
             role_keywords=role_keywords,
             tavily_budget=tavily_budget,
             force=force,
+            companies_path=companies_path,
             now=now,
         )
