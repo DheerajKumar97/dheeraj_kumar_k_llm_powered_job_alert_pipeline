@@ -1,0 +1,307 @@
+"""Unit tests for roles, experience, config, state, and pure inclusion/formatting rules."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+
+import pytest
+
+from job_alert.config import IST, Config
+from job_alert.rules import (
+    EMAIL_COLUMNS,
+    escape_html_cell,
+    evaluate_job,
+    extract_experience_level,
+    format_posted_ist,
+    format_relative_posted,
+    format_role_priority,
+    is_within_24_hours,
+    match_role_priority,
+    normalize_location,
+    parse_posted_time,
+    sanitize_csv_cell,
+    sort_jobs_by_priority_and_date,
+    sort_jobs_newest_first,
+)
+from job_alert.state import StateStore, compute_slot
+
+
+class TestConfig:
+    def test_defaults_use_gpt_6_luna(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("OPENAI_MODEL", raising=False)
+        monkeypatch.delenv("ROLE_KEYWORDS", raising=False)
+        monkeypatch.delenv("TAVILY_BUDGET", raising=False)
+        monkeypatch.delenv("FORCE", raising=False)
+
+        cfg = Config.from_env()
+        assert cfg.openai_model == "gpt-6-luna"
+        assert cfg.tavily_budget == 15
+        assert cfg.role_keywords == ()
+        assert cfg.force is False
+
+    def test_rejects_gpt_4o_mini(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("OPENAI_MODEL", "gpt-4o-mini")
+        with pytest.raises(ValueError, match="gpt-4o-mini"):
+            Config.from_env()
+
+    def test_parses_role_keywords_and_force(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("OPENAI_MODEL", "gpt-6-luna")
+        monkeypatch.setenv("ROLE_KEYWORDS", " Python, Backend , , ML ")
+        monkeypatch.setenv("TAVILY_BUDGET", "10")
+        monkeypatch.setenv("FORCE", "true")
+
+        cfg = Config.from_env()
+        assert cfg.role_keywords == ("python", "backend", "ml")
+        assert cfg.tavily_budget == 10
+        assert cfg.force is True
+
+
+class TestRolesAndExperience:
+    @pytest.mark.parametrize(
+        ("title", "expected_priority"),
+        [
+            ("Power BI Developer", 1),
+            ("Tableau Developer", 1),
+            ("BI Engineer", 1),
+            ("Business Intelligence Engineer", 1),
+            ("Business Intelligence Analyst", 1),
+            ("Data Analyst", 1),
+            ("BI Analyst", 1),
+            ("Senior BI Analyst", 1),
+            ("SI BI Engineer", 1),
+            ("Sr. BI Engineer", 1),
+            ("Senior Analytics Engineer", 2),
+            ("Analytics Engineer", 2),
+            ("Snowflake Analytics Engineer", 2),
+            ("Snowflake BI Engineer", 2),
+            ("Databricks BI Engineer", 2),
+            ("Microsoft Fabric BI Engineer", 2),
+            ("Microsoft Fabric Engineer", 2),
+            ("Microsoft Fabric Analytics Engineer", 2),
+            ("Senior Data Engineer", 3),
+            ("Data Engineer", 3),
+            ("Microsoft Fabric Data Engineer", 3),
+            ("Snowflake Data Engineer", 3),
+            ("Frontend Engineer", None),
+            ("Product Manager", None),
+        ],
+    )
+    def test_match_role_priority_tiers(self, title: str, expected_priority: int | None) -> None:
+        prio, _ = match_role_priority(title)
+        assert prio == expected_priority
+
+    def test_role_keywords_override(self) -> None:
+        assert match_role_priority("Python Backend Developer", ("python",))[0] == 99
+        assert format_role_priority(99) == "Matched"
+        assert format_role_priority(1) == "Priority 1"
+        assert match_role_priority("Data Analyst", ("python",)) == (None, None)
+
+    def test_extract_experience_level(self) -> None:
+        assert extract_experience_level("Power BI Developer", "<p>Requires 3-5 years of experience</p>") == "3-5 years"
+        assert extract_experience_level("Senior BI Analyst", "Minimum 5+ years in SQL") == "Senior (5+ years)"
+        assert extract_experience_level("Senior Data Engineer", "") == "Senior"
+        assert extract_experience_level("Data Analyst", "", {"monthsOfExperience": 36}) == "3+ years"
+        assert extract_experience_level("BI Engineer", "") == "Not specified"
+
+
+class TestLocationRules:
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("Bangalore, India", "Bangalore"),
+            ("Bengaluru, Karnataka, India", "Bangalore"),
+            ("Hybrid - Bengaluru", "Bangalore"),
+            ("Remote - India", "Remote"),
+            ("Remote (India)", "Remote"),
+            ("Work from home - Pan India", "Remote"),
+            ("Remote", "Remote"),
+            ("Fully Remote", "Remote"),
+            ("Remote - Anywhere", "Remote"),
+            ("Remote - Global", "Remote"),
+            ("Remote - Worldwide", "Remote"),
+            ("Remote - Indiana, USA", None),
+            ("Remote, IN", None),
+            ("Remote - US", None),
+            ("Remote - US, India", None),
+            ("Remote - EMEA", None),
+            ("Remote - UK", None),
+            ("Remote - Singapore", None),
+            ("Mumbai, India", None),
+            ("Hyderabad", None),
+            ("", None),
+            (None, None),
+        ],
+    )
+    def test_normalize_location(self, raw: str | None, expected: str | None) -> None:
+        assert normalize_location(raw) == expected
+
+
+class TestDateTimeAndInclusion:
+    def test_parse_posted_time_rejects_date_only_and_naive(self) -> None:
+        assert parse_posted_time("2026-12-16") is None
+        assert parse_posted_time("2026-12-16T10:30:00") is None
+        assert parse_posted_time(True) is None
+        assert parse_posted_time(False) is None
+        assert parse_posted_time("") is None
+        assert parse_posted_time(None) is None
+
+    def test_parse_posted_time_converts_utc_and_epoch_ms_to_ist(self) -> None:
+        dt = parse_posted_time("2026-12-17T01:30:00Z")
+        assert dt is not None
+        assert dt.tzinfo == IST
+        assert dt.hour == 7 and dt.minute == 0
+
+        epoch_ms = int(datetime(2026, 12, 17, 1, 30, tzinfo=timezone.utc).timestamp() * 1000)
+        dt_ms = parse_posted_time(epoch_ms)
+        assert dt_ms == dt
+
+    def test_evaluate_job_7_day_boundary_future_and_priority(self) -> None:
+        now = datetime(2026, 12, 17, 10, 0, tzinfo=IST)
+
+        ok_recent, loc, prio, reason = evaluate_job(
+            {
+                "title": "Senior BI Analyst",
+                "url": "https://example.com/jobs/1",
+                "location": "Bengaluru",
+                "posted": (now - timedelta(days=7)).isoformat(),
+            },
+            now=now,
+        )
+        assert ok_recent is True
+        assert loc == "Bangalore"
+        assert prio == 1
+        assert reason is None
+
+        ok_old, _, _, reason_old = evaluate_job(
+            {
+                "title": "Power BI Developer",
+                "url": "https://example.com/jobs/2",
+                "location": "Bengaluru",
+                "posted": (now - timedelta(days=7, minutes=1)).isoformat(),
+            },
+            now=now,
+        )
+        assert ok_old is False
+        assert "7 days" in (reason_old or "")
+
+        ok_future, _, _, reason_future = evaluate_job(
+            {
+                "title": "Data Engineer",
+                "url": "https://example.com/jobs/3",
+                "location": "Bengaluru",
+                "posted": (now + timedelta(minutes=5)).isoformat(),
+            },
+            now=now,
+        )
+        assert ok_future is False
+        assert "future" in (reason_future or "")
+
+        ok_role, _, _, reason_role = evaluate_job(
+            {
+                "title": "Frontend Engineer",
+                "url": "https://example.com/jobs/4",
+                "location": "Remote - India",
+                "posted": (now - timedelta(hours=2)).isoformat(),
+            },
+            now=now,
+        )
+        assert ok_role is False
+        assert "Priority 1-3" in (reason_role or "")
+
+    def test_within_24_hours_and_formatting(self) -> None:
+        now = datetime(2026, 12, 17, 10, 0, tzinfo=IST)
+        p_3h = now - timedelta(hours=3)
+        p_24h = now - timedelta(hours=24)
+        p_25h = now - timedelta(hours=25)
+        p_20m = now - timedelta(minutes=20)
+
+        assert is_within_24_hours(p_3h, now) is True
+        assert is_within_24_hours(p_24h, now) is True
+        assert is_within_24_hours(p_25h, now) is False
+        assert format_relative_posted(p_3h, now) == "3 hours before"
+        assert format_relative_posted(p_20m, now) == "Less than 1 hour before"
+        assert format_posted_ist(p_3h) == "17 Dec 2026, 07:00 AM"
+
+    def test_sort_jobs_newest_first_and_by_priority(self) -> None:
+        t1 = datetime(2026, 12, 15, 9, 0, tzinfo=IST)
+        t2 = datetime(2026, 12, 17, 9, 0, tzinfo=IST)
+        t3 = datetime(2026, 12, 16, 9, 0, tzinfo=IST)
+        jobs = [
+            {"id": "p3_new", "prio": 3, "posted": t2},
+            {"id": "p1_old", "prio": 1, "posted": t1},
+            {"id": "p1_mid", "prio": 1, "posted": t3},
+            {"id": "p2_new", "prio": 2, "posted": t2},
+        ]
+        ordered_time = sort_jobs_newest_first(jobs, lambda j: j["posted"])
+        assert [j["id"] for j in ordered_time[:2]] == ["p3_new", "p2_new"]
+
+        ordered_prio = sort_jobs_by_priority_and_date(
+            jobs, lambda j: j["prio"], lambda j: j["posted"]
+        )
+        assert [j["id"] for j in ordered_prio] == ["p1_mid", "p1_old", "p2_new", "p3_new"]
+
+
+class TestSanitizationAndState:
+    def test_email_columns_match_excel_tracker_fields(self) -> None:
+        assert EMAIL_COLUMNS == [
+            "Company Name",
+            "Company Website Link",
+            "Company Job Post (Website) Link",
+            "Company Job Post LinkedIn Link",
+            "Company Job Post Naukri Link",
+            "Job Role",
+            "Role Priority",
+            "Job Experience",
+            "Job Posted Source",
+            "Job Location",
+            "Job Posted Date & Time (IST)",
+            "Posted Within 24 Hours",
+            "Official Company E-mail",
+            "Direct HR E-mail",
+            "Job Posted Hours",
+        ]
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("=SUM(A1:A2)", "'=SUM(A1:A2)"),
+            ("+cmd|'/C calc'!A0", "'+cmd|'/C calc'!A0"),
+            ("-1+1", "'-1+1"),
+            ("@SUM(1,2)", "'@SUM(1,2)"),
+            ("\t=1+1", "'\t=1+1"),
+            ("  =1+1", "'  =1+1"),
+            ("-", "-"),
+            ("Normal Title", "Normal Title"),
+        ],
+    )
+    def test_sanitize_csv_cell(self, raw: str, expected: str) -> None:
+        assert sanitize_csv_cell(raw) == expected
+
+    def test_escape_html_cell(self) -> None:
+        assert escape_html_cell("<script>alert(1)</script>") == "&lt;script&gt;alert(1)&lt;/script&gt;"
+        assert (
+            escape_html_cell('https://example.com/a?x=1&y="2"')
+            == '<a href="https://example.com/a?x=1&amp;y=&quot;2&quot;">Open</a>'
+        )
+        assert escape_html_cell("javascript:alert(1)") == "javascript:alert(1)"
+
+    def test_compute_slot_boundaries(self) -> None:
+        assert compute_slot(datetime(2026, 12, 17, 7, 15, tzinfo=IST)) == "2026-12-17-AM"
+        assert compute_slot(datetime(2026, 12, 17, 22, 15, tzinfo=IST)) == "2026-12-17-PM"
+        assert compute_slot(datetime(2026, 12, 18, 0, 30, tzinfo=IST)) == "2026-12-17-PM"
+
+    def test_state_store_load_save_and_pruning(self, tmp_path) -> None:
+        state_file = tmp_path / "state.json"
+        store = StateStore(state_file)
+        store.load()
+        now = datetime(2026, 12, 17, 10, 0, tzinfo=IST)
+        store.set_tavily_cache("stale query", ["linkedin.com"], [{"url": "a"}], now - timedelta(days=20))
+        store.set_tavily_cache("fresh query", ["linkedin.com"], [{"url": "b"}], now - timedelta(hours=1))
+        store.save(now)
+
+        reloaded = StateStore(state_file)
+        reloaded.load()
+        assert reloaded.get_tavily_cache("stale query", ["linkedin.com"], now) is None
+        assert reloaded.get_tavily_cache("fresh query", ["linkedin.com"], now) == [{"url": "b"}]
+        assert json.loads(state_file.read_text(encoding="utf-8"))["last_sent"] is None

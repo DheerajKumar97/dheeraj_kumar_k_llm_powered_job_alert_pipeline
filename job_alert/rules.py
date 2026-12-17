@@ -1,0 +1,376 @@
+"""Pure domain rules: roles, experience, date/time parsing, location matching, sorting, and sanitization."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+import html
+import re
+from typing import Any, Callable, Optional, Sequence, TypeVar
+
+from bs4 import BeautifulSoup
+
+from job_alert.config import IST
+
+EMAIL_COLUMNS = [
+    "Company Name",
+    "Company Website Link",
+    "Company Job Post (Website) Link",
+    "Company Job Post LinkedIn Link",
+    "Company Job Post Naukri Link",
+    "Job Role",
+    "Role Priority",
+    "Job Experience",
+    "Job Posted Source",
+    "Job Location",
+    "Job Posted Date & Time (IST)",
+    "Posted Within 24 Hours",
+    "Official Company E-mail",
+    "Direct HR E-mail",
+    "Job Posted Hours",
+]
+
+PRIORITY_ROLES: dict[int, tuple[str, ...]] = {
+    1: (
+        "Power BI Developer",
+        "Tableau Developer",
+        "BI Engineer",
+        "Business Intelligence Engineer",
+        "Business Intelligence Analyst",
+        "Data Analyst",
+        "BI Analyst",
+        "Senior BI Analyst",
+        "SI BI Engineer",
+        "Senior BI Engineer",
+    ),
+    2: (
+        "Senior Analytics Engineer",
+        "Analytics Engineer",
+        "Snowflake Analytics Engineer",
+        "Snowflake BI Engineer",
+        "Databricks BI Engineer",
+        "Microsoft Fabric BI Engineer",
+        "Microsoft Fabric Engineer",
+        "Microsoft Fabric Analytics Engineer",
+    ),
+    3: (
+        "Senior Data Engineer",
+        "Data Engineer",
+        "Microsoft Fabric Data Engineer",
+        "Snowflake Data Engineer",
+    ),
+}
+
+_DATETIME_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
+_BANGALORE_RE = re.compile(r"\b(?:bangalore|bengaluru)\b")
+_REMOTE_INDICATOR_RE = re.compile(r"\b(?:remote|work\s+from\s+home|wfh|telecommute)\b")
+_ALLOWED_REMOTE_PHRASES = (
+    re.compile(r"\bwork\s+from\s+home\b"),
+    re.compile(r"\b(?:in|across|all\s+over|pan[\s-]+)\s*india\b"),
+    re.compile(r"\bremote[\s-]+(?:first|friendly|only|eligible|optional|position|role|job|work)\b"),
+    re.compile(r"\b(?:fully|100%)\s+remote\b"),
+    re.compile(r"\b(?:remote|wfh|telecommute|virtual|anywhere|global|worldwide|distributed|flexible|india|only|fully)\b"),
+)
+
+_EXP_RANGE_RE = re.compile(
+    r"\b(\d{1,2})\s*(?:-|–|—|to)\s*(\d{1,2})\+?\s*(?:years?|yrs?)\b",
+    re.I,
+)
+_EXP_PLUS_RE = re.compile(
+    r"\b(?:minimum(?:\s+of)?|at\s+least|min\.?)?\s*(\d{1,2})\s*\+\s*(?:years?|yrs?)\b"
+    r"|\b(?:minimum(?:\s+of)?|at\s+least)\s*(\d{1,2})\s*(?:years?|yrs?)\b",
+    re.I,
+)
+_SENIORITY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:intern|internship)\b", re.I), "Intern"),
+    (re.compile(r"\b(?:fresher|entry[\s-]level|graduate|trainee)\b", re.I), "Entry Level"),
+    (re.compile(r"\b(?:junior|jr\.?|associate)\b", re.I), "Junior"),
+    (re.compile(r"\bprincipal\b", re.I), "Principal"),
+    (re.compile(r"\bstaff\b", re.I), "Staff"),
+    (re.compile(r"\blead\b", re.I), "Lead"),
+    (re.compile(r"\barchitect\b", re.I), "Architect"),
+    (re.compile(r"\bmanager\b", re.I), "Manager"),
+    (re.compile(r"\b(?:senior|sr\.?)\b", re.I), "Senior"),
+    (re.compile(r"\b(?:mid[\s-]level|intermediate)\b", re.I), "Mid-Level"),
+)
+
+T = TypeVar("T")
+
+
+def _normalize_role_text(text: str) -> str:
+    lowered = text.lower()
+    lowered = re.sub(r"\bsr\.?\s+", "senior ", lowered)
+    lowered = re.sub(r"[^a-z0-9]+", " ", lowered)
+    return " ".join(lowered.split())
+
+
+_COMPILED_PRIORITY_ROLES: list[tuple[int, int, str, re.Pattern[str]]] = sorted(
+    [
+        (
+            len(_normalize_role_text(role)),
+            -priority,
+            role,
+            re.compile(rf"\b{re.escape(_normalize_role_text(role))}\b"),
+        )
+        for priority, roles in PRIORITY_ROLES.items()
+        for role in roles
+    ],
+    key=lambda item: (item[0], item[1]),
+    reverse=True,
+)
+
+
+def match_role_priority(
+    title: str,
+    role_keywords: Sequence[str] = (),
+) -> tuple[Optional[int], Optional[str]]:
+    """Match job title against configured keywords or default Priority 1-3 roles.
+
+    Returns (priority_int, matched_role_label) or (None, None) if unmatched.
+    """
+    norm_title = _normalize_role_text(title)
+    if not norm_title:
+        return None, None
+
+    matched_priority: Optional[int] = None
+    matched_role: Optional[str] = None
+    for _, neg_priority, role_name, pattern in _COMPILED_PRIORITY_ROLES:
+        if pattern.search(norm_title):
+            matched_priority = -neg_priority
+            matched_role = role_name
+            break
+
+    if role_keywords:
+        title_lower = title.lower()
+        if not any(kw in title_lower for kw in role_keywords):
+            return None, None
+        if matched_priority is not None:
+            return matched_priority, matched_role
+        return 99, "Matched"
+
+    return matched_priority, matched_role
+
+
+def format_role_priority(priority: Optional[int]) -> str:
+    """Format numeric role priority for output columns."""
+    if priority in (1, 2, 3):
+        return f"Priority {priority}"
+    return "Matched"
+
+
+def extract_experience_level(
+    title: str,
+    description: str = "",
+    experience_requirements: Any = None,
+) -> str:
+    """Extract experience level from title, structured requirements, or description."""
+    extra_parts: list[str] = []
+    structured_years = ""
+
+    if isinstance(experience_requirements, dict):
+        months = experience_requirements.get("monthsOfExperience")
+        if isinstance(months, (int, float)) and not isinstance(months, bool) and months > 0:
+            years_val = months / 12.0
+            if years_val.is_integer():
+                structured_years = f"{int(years_val)}+ years"
+            else:
+                structured_years = f"{years_val:.1f}+ years"
+        for key in ("description", "name", "value"):
+            val = experience_requirements.get(key)
+            if isinstance(val, str) and val.strip():
+                extra_parts.append(val.strip())
+    elif isinstance(experience_requirements, str) and experience_requirements.strip():
+        extra_parts.append(experience_requirements.strip())
+
+    raw_desc = " ".join(extra_parts + ([description] if description else []))
+    clean_desc = ""
+    if raw_desc:
+        if "<" in raw_desc and ">" in raw_desc:
+            clean_desc = BeautifulSoup(raw_desc, "html.parser").get_text(" ", strip=True)
+        else:
+            clean_desc = " ".join(raw_desc.split())
+
+    years_label = structured_years
+    if not years_label and clean_desc:
+        if m := _EXP_RANGE_RE.search(clean_desc):
+            lo, hi = int(m.group(1)), int(m.group(2))
+            if 0 <= lo <= hi <= 25:
+                years_label = f"{lo}-{hi} years"
+        if not years_label:
+            if m := _EXP_PLUS_RE.search(clean_desc):
+                num_str = m.group(1) or m.group(2)
+                if num_str:
+                    n = int(num_str)
+                    if 1 <= n <= 25:
+                        years_label = f"{n}+ years"
+
+    seniority = ""
+    for pattern, label in _SENIORITY_PATTERNS:
+        if pattern.search(title or ""):
+            seniority = label
+            break
+
+    if seniority and years_label:
+        return f"{seniority} ({years_label})"
+    if years_label:
+        return years_label
+    if seniority:
+        return seniority
+    return "Not specified"
+
+
+def parse_posted_time(value: Any) -> Optional[datetime]:
+    """Parse an exact posted date+time value and convert it to IST.
+
+    Date-only strings and naive datetimes without timezone offsets are rejected.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+
+    if isinstance(value, (int, float)):
+        if value >= 1_000_000_000_000:
+            return datetime.fromtimestamp(value / 1000.0, tz=IST)
+        if value >= 1_000_000_000:
+            return datetime.fromtimestamp(float(value), tz=IST)
+        return None
+
+    if not isinstance(value, str):
+        return None
+
+    s = value.strip()
+    if not s or not _DATETIME_PREFIX_RE.match(s):
+        return None
+
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+    if dt.tzinfo is None:
+        return None
+
+    return dt.astimezone(IST)
+
+
+def normalize_location(text: Optional[str]) -> Optional[str]:
+    """Classify location strictly as 'Bangalore', 'Remote', or None.
+
+    Remote qualifies only for India or when no other country/place is named.
+    """
+    if not text or not text.strip():
+        return None
+
+    t = text.lower()
+    if _BANGALORE_RE.search(t):
+        return "Bangalore"
+
+    if not _REMOTE_INDICATOR_RE.search(t):
+        return None
+
+    stripped = t
+    for pattern in _ALLOWED_REMOTE_PHRASES:
+        stripped = pattern.sub(" ", stripped)
+
+    remaining = re.sub(r"[^a-z]", "", stripped)
+    return "Remote" if not remaining else None
+
+
+def evaluate_job(
+    job: dict[str, Any],
+    now: datetime,
+    max_age_days: int = 7,
+    role_keywords: Sequence[str] = (),
+) -> tuple[bool, Optional[str], Optional[int], Optional[str]]:
+    """Evaluate a website job against location, exact time, 7-day window, and role rules."""
+    title = (job.get("title") or "").strip()
+    url = (job.get("url") or "").strip()
+    if not title or not url:
+        return False, None, None, "missing title or url"
+
+    raw_loc = job.get("location")
+    location_label = normalize_location(raw_loc if isinstance(raw_loc, str) else "")
+    if not location_label:
+        return False, None, None, f"location mismatch ({raw_loc!r})"
+
+    raw_posted = job.get("posted")
+    if isinstance(raw_posted, datetime):
+        posted = raw_posted.astimezone(IST) if raw_posted.tzinfo else None
+    else:
+        posted = parse_posted_time(raw_posted)
+
+    if posted is None:
+        return False, None, None, "missing or date-only posted time"
+
+    now_ist = now.astimezone(IST) if now.tzinfo else now.replace(tzinfo=IST)
+    delta = now_ist - posted
+    if delta < timedelta(0):
+        return False, None, None, "posted time is in the future"
+    if delta > timedelta(days=max_age_days):
+        return False, None, None, f"older than {max_age_days} days"
+
+    role_priority, _ = match_role_priority(title, role_keywords)
+    if role_priority is None:
+        msg = "role keywords mismatch" if role_keywords else "role mismatch (not in target Priority 1-3 roles)"
+        return False, None, None, msg
+
+    return True, location_label, role_priority, None
+
+
+def is_within_24_hours(posted: datetime, now: datetime) -> bool:
+    """Return True when posted is between 0 and 24 hours before now (inclusive)."""
+    now_ist = now.astimezone(IST) if now.tzinfo else now.replace(tzinfo=IST)
+    posted_ist = posted.astimezone(IST) if posted.tzinfo else posted.replace(tzinfo=IST)
+    delta = now_ist - posted_ist
+    return timedelta(0) <= delta <= timedelta(hours=24)
+
+
+def format_posted_ist(posted: datetime) -> str:
+    """Format an aware datetime in IST for email/CSV output."""
+    posted_ist = posted.astimezone(IST) if posted.tzinfo else posted.replace(tzinfo=IST)
+    return posted_ist.strftime("%d %b %Y, %I:%M %p")
+
+
+def format_relative_posted(posted: datetime, now: datetime) -> str:
+    """Format relative age in hours, e.g. '3 hours before'."""
+    now_ist = now.astimezone(IST) if now.tzinfo else now.replace(tzinfo=IST)
+    posted_ist = posted.astimezone(IST) if posted.tzinfo else posted.replace(tzinfo=IST)
+    hours = int((now_ist - posted_ist).total_seconds() // 3600)
+    if hours <= 0:
+        return "Less than 1 hour before"
+    if hours == 1:
+        return "1 hour before"
+    return f"{hours} hours before"
+
+
+def sort_jobs_newest_first(items: Sequence[T], key_fn: Callable[[T], datetime]) -> list[T]:
+    """Return items sorted newest-first by their posted timestamp."""
+    return sorted(items, key=key_fn, reverse=True)
+
+
+def sort_jobs_by_priority_and_date(
+    items: Sequence[T],
+    priority_fn: Callable[[T], int],
+    posted_fn: Callable[[T], datetime],
+) -> list[T]:
+    """Sort items by role priority ascending (1 -> 2 -> 3), then newest-first."""
+    return sorted(items, key=lambda item: (priority_fn(item), -posted_fn(item).timestamp()))
+
+
+def sanitize_csv_cell(value: object) -> str:
+    """Prefix dangerous formula starters to prevent CSV/Excel spreadsheet injection."""
+    s = str(value)
+    if s == "-":
+        return "-"
+    if not s:
+        return s
+    if s[0] in ("=", "+", "-", "@", "\t", "\r") or s.lstrip(" \t\r\n").startswith(("=", "+", "-", "@")):
+        return "'" + s
+    return s
+
+
+def escape_html_cell(value: object) -> str:
+    """HTML-escape scraped values and render safe http(s) links."""
+    raw = str(value)
+    escaped = html.escape(raw, quote=True)
+    if raw.startswith(("http://", "https://")):
+        return f'<a href="{escaped}">Open</a>'
+    return escaped

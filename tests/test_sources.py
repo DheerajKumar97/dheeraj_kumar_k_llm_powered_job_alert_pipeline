@@ -1,0 +1,352 @@
+"""Unit tests for company discovery, ATS/Schema.org extractors, and confirmation."""
+
+from __future__ import annotations
+
+from datetime import datetime
+import json
+from types import SimpleNamespace
+
+import pytest
+
+import job_alert.clients as clients_mod
+from job_alert.clients import BrevoClient, HttpClient, OpenAIMatcher, TavilyClient
+from job_alert.config import IST
+from job_alert.sources import (
+    confirm_external_listing,
+    discover_company_profile,
+    extract_emails_from_html,
+    extract_schema_org_jobs,
+    fetch_official_jobs,
+    pick_official_website_deterministically,
+)
+from job_alert.state import StateStore
+
+
+class FakeResponse:
+    def __init__(self, url: str, text: str = "", json_data=None, ok: bool = True, status_code: int = 200):
+        self.url = url
+        self.text = text
+        self._json = json_data
+        self.ok = ok
+        self.status_code = status_code
+
+    def json(self):
+        return self._json
+
+    def raise_for_status(self):
+        if not self.ok:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+
+class FakeHttpSession:
+    def __init__(self, routes: dict[str, FakeResponse]):
+        self.routes = routes
+        self.calls: list[str] = []
+
+    def get(self, url: str, **kwargs):
+        self.calls.append(url)
+        return self.routes.get(url, FakeResponse(url, ok=False, status_code=404))
+
+
+class FakeTavilySession:
+    def __init__(self, results_by_domain: dict[str, list[dict]]):
+        self.results_by_domain = results_by_domain
+        self.calls: list[dict] = []
+
+    def post(self, url: str, json=None, **kwargs):
+        self.calls.append(json or {})
+        domains = (json or {}).get("include_domains") or ["*"]
+        key = domains[0]
+        return FakeResponse(url, json_data={"results": self.results_by_domain.get(key, [])})
+
+
+class FakeOpenAIClient:
+    def __init__(self, return_url: str | None):
+        self.return_url = return_url
+        self.calls: list[dict] = []
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    def _create(self, **kwargs):
+        self.calls.append(kwargs)
+        content = json.dumps({"url": self.return_url})
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+
+class TestCompanyDiscovery:
+    def test_extract_emails_rejects_lookalike_and_assets(self) -> None:
+        html_doc = """
+        <html><body>
+          <img src="hero@2x.png">
+          <a href="mailto:careers@postman.com?subject=Hi">Careers</a>
+          <p>Contact info@postman.com or fake@evil-postman.com</p>
+        </body></html>
+        """
+        emails = extract_emails_from_html(html_doc, "postman.com")
+        assert emails == {"careers@postman.com", "info@postman.com"}
+
+    def test_pick_official_website_skips_aggregators(self) -> None:
+        results = [
+            {"url": "https://www.linkedin.com/company/razorpay"},
+            {"url": "https://www.glassdoor.co.in/Overview/Working-at-Razorpay"},
+            {"url": "https://razorpay.com/about"},
+        ]
+        assert pick_official_website_deterministically("Razorpay", results) == "https://razorpay.com"
+
+    def test_discover_company_profile_discovers_and_caches_without_openai(self, tmp_path) -> None:
+        now = datetime(2026, 12, 17, 9, 0, tzinfo=IST)
+        store = StateStore(tmp_path / "state.json")
+        store.load()
+
+        http_session = FakeHttpSession(
+            {
+                "https://acme.in/": FakeResponse(
+                    "https://acme.in/",
+                    '<html><a href="/careers">Careers</a><a href="mailto:hello@acme.in">Email</a></html>',
+                ),
+                "https://acme.in/careers": FakeResponse(
+                    "https://acme.in/careers",
+                    '<html><p>Reach jobs@acme.in</p></html>',
+                ),
+            }
+        )
+        tavily_session = FakeTavilySession(
+            {
+                "*": [
+                    {"url": "https://www.linkedin.com/company/acme"},
+                    {"url": "https://acme.in/"},
+                ]
+            }
+        )
+        http = HttpClient(session=http_session)
+        tavily = TavilyClient(budget=5, state_store=store, session=tavily_session, api_key="test")
+
+        profile = discover_company_profile(
+            {"company_name": "Acme"},
+            state_store=store,
+            http_client=http,
+            tavily_client=tavily,
+            now=now,
+        )
+        assert profile is not None
+        assert profile["website"] == "https://acme.in"
+        assert profile["careers"] == "https://acme.in/careers"
+        assert profile["official_email"] == "hello@acme.in"
+        assert profile["hr_email"] == "jobs@acme.in"
+        assert len(tavily_session.calls) == 1
+
+        # Second call reuses cached profile without hitting Tavily or HTTP
+        http_calls_before = len(http_session.calls)
+        profile2 = discover_company_profile(
+            {"company_name": "Acme"},
+            state_store=store,
+            http_client=http,
+            tavily_client=tavily,
+            now=now,
+        )
+        assert profile2 == profile
+        assert len(tavily_session.calls) == 1
+        assert len(http_session.calls) == http_calls_before
+
+
+class TestJobExtractors:
+    def test_greenhouse_lever_ashby_extractors_handle_nulls(self) -> None:
+        http = HttpClient(
+            session=FakeHttpSession(
+                {
+                    "https://acme.com/careers": FakeResponse(
+                        "https://acme.com/careers",
+                        '<iframe src="https://boards.greenhouse.io/embed/job_board?for=acme"></iframe>',
+                    ),
+                    "https://boards-api.greenhouse.io/v1/boards/acme/jobs?content=true": FakeResponse(
+                        "https://boards-api.greenhouse.io/v1/boards/acme/jobs?content=true",
+                        json_data={
+                            "jobs": [
+                                {
+                                    "title": "Senior BI Engineer",
+                                    "location": None,
+                                    "content": "<p>Requires 4-6 years in BI and SQL.</p>",
+                                    "absolute_url": "https://boards.greenhouse.io/acme/jobs/1",
+                                    "first_published": "2026-12-17T02:00:00Z",
+                                }
+                            ]
+                        },
+                    ),
+                    "https://leverco.com/careers": FakeResponse(
+                        "https://leverco.com/careers",
+                        '<a href="https://jobs.lever.co/leverco">Jobs</a>',
+                    ),
+                    "https://api.lever.co/v0/postings/leverco?mode=json": FakeResponse(
+                        "https://api.lever.co/v0/postings/leverco?mode=json",
+                        json_data=[
+                            {
+                                "text": "Power BI Developer",
+                                "categories": {"location": "Bengaluru"},
+                                "workplaceType": "hybrid",
+                                "descriptionPlain": "At least 3 years of Power BI experience.",
+                                "hostedUrl": "https://jobs.lever.co/leverco/123",
+                                "createdAt": 1797476400000,
+                            }
+                        ],
+                    ),
+                    "https://ashbyco.com/careers": FakeResponse(
+                        "https://ashbyco.com/careers",
+                        '<a href="https://jobs.ashbyhq.com/ashby.co">Jobs</a>',
+                    ),
+                    "https://api.ashbyhq.com/posting-api/job-board/ashby.co": FakeResponse(
+                        "https://api.ashbyhq.com/posting-api/job-board/ashby.co",
+                        json_data={
+                            "jobs": [
+                                {
+                                    "title": "Snowflake Analytics Engineer",
+                                    "location": "India",
+                                    "isRemote": True,
+                                    "descriptionPlain": "2+ years with Snowflake and dbt.",
+                                    "jobUrl": "https://jobs.ashbyhq.com/ashby.co/abc",
+                                    "publishedAt": "2026-12-17T03:00:00Z",
+                                }
+                            ]
+                        },
+                    ),
+                }
+            )
+        )
+
+        gh_jobs = fetch_official_jobs({"website": "https://acme.com", "careers": "https://acme.com/careers"}, http)
+        assert gh_jobs[0]["title"] == "Senior BI Engineer"
+        assert gh_jobs[0]["location"] == ""
+        assert gh_jobs[0]["experience"] == "Senior (4-6 years)"
+
+        lv_jobs = fetch_official_jobs({"website": "https://leverco.com", "careers": "https://leverco.com/careers"}, http)
+        assert lv_jobs[0]["location"] == "Bengaluru hybrid"
+        assert lv_jobs[0]["experience"] == "3+ years"
+
+        ab_jobs = fetch_official_jobs({"website": "https://ashbyco.com", "careers": "https://ashbyco.com/careers"}, http)
+        assert ab_jobs[0]["location"] == "India Remote"
+        assert ab_jobs[0]["experience"] == "2+ years"
+
+    def test_schema_org_graph_and_telecommute_clean_location(self) -> None:
+        html_doc = """
+        <html><head>
+        <script type="application/ld+json">
+        {
+          "@context": "https://schema.org",
+          "@graph": [
+            {
+              "@type": "JobPosting",
+              "title": "Data Analyst",
+              "datePosted": "2026-12-17T04:00:00+05:30",
+              "experienceRequirements": {"@type": "OccupationalExperienceRequirements", "monthsOfExperience": 24},
+              "jobLocationType": "TELECOMMUTE",
+              "applicantLocationRequirements": {"@type": "Country", "name": "India"}
+            }
+          ]
+        }
+        </script>
+        </head></html>
+        """
+        jobs = extract_schema_org_jobs(html_doc, "https://example.com/jobs/data-analyst")
+        assert len(jobs) == 1
+        assert jobs[0]["location"] == "India, Remote"
+        assert jobs[0]["url"] == "https://example.com/jobs/data-analyst"
+        assert jobs[0]["experience"] == "2+ years"
+
+
+class TestConfirmationAndOpenAIMatcher:
+    def test_openai_matcher_omits_temperature_and_rejects_invented_urls(self) -> None:
+        fake_openai = FakeOpenAIClient("https://www.linkedin.com/jobs/view/invented")
+        matcher = OpenAIMatcher(model="gpt-6-luna", client=fake_openai)
+        picked = matcher.pick_matching_url(
+            "Postman",
+            {"title": "Python Engineer", "location": "Bangalore", "url": "https://postman.com/jobs/1"},
+            [{"url": "https://www.linkedin.com/jobs/view/999", "title": "Python Engineer", "text": "Bangalore"}],
+        )
+        assert picked is None
+        assert "temperature" not in fake_openai.calls[0]
+        assert fake_openai.calls[0]["model"] == "gpt-6-luna"
+        assert fake_openai.calls[0]["response_format"]["type"] == "json_schema"
+
+    def test_confirm_external_listing_caches_and_respects_budget(self, tmp_path) -> None:
+        now = datetime(2026, 12, 17, 9, 0, tzinfo=IST)
+        store = StateStore(tmp_path / "state.json")
+        store.load()
+
+        tavily_session = FakeTavilySession(
+            {
+                "linkedin.com": [
+                    {"url": "https://www.linkedin.com/company/postman", "title": "Postman", "content": ""},
+                    {
+                        "url": "https://www.linkedin.com/jobs/view/12345",
+                        "title": "Python Engineer - Postman",
+                        "content": "Bangalore",
+                    },
+                ]
+            }
+        )
+        tavily = TavilyClient(budget=1, state_store=store, session=tavily_session, api_key="test")
+        matcher = OpenAIMatcher(
+            model="gpt-6-luna",
+            client=FakeOpenAIClient("https://www.linkedin.com/jobs/view/12345"),
+        )
+        job = {
+            "title": "Python Engineer",
+            "location": "Bengaluru",
+            "location_label": "Bangalore",
+            "url": "https://boards.greenhouse.io/postman/jobs/1",
+        }
+
+        links, reason = confirm_external_listing("Postman", job, store, tavily, matcher, now)
+        assert reason is None
+        assert links == {"linkedin": "https://www.linkedin.com/jobs/view/12345"}
+        assert tavily.remaining_budget == 0
+
+        # Second job exceeds budget -> returns budget exhausted without negatively caching
+        job2 = {
+            "title": "Go Engineer",
+            "location": "Bengaluru",
+            "location_label": "Bangalore",
+            "url": "https://boards.greenhouse.io/postman/jobs/2",
+        }
+        links2, reason2 = confirm_external_listing("Postman", job2, store, tavily, matcher, now)
+        assert links2 == {}
+        assert reason2 == "Tavily budget exhausted"
+        assert store.get_match(job2["url"], now) is None
+
+    def test_openai_matcher_accepts_open_api_key_alias(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        captured: list[str | None] = []
+
+        def fake_openai_ctor(api_key: str | None = None):
+            captured.append(api_key)
+            return FakeOpenAIClient(None)
+
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        monkeypatch.setenv("OPEN_API_KEY", "alias-openai-key")
+        monkeypatch.setattr(clients_mod, "OpenAI", fake_openai_ctor)
+
+        matcher = OpenAIMatcher(model="gpt-6-luna")
+        matcher._get_client()
+        assert captured == ["alias-openai-key"]
+
+    def test_brevo_client_accepts_smtp_user_and_defaults_to_email(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        now = datetime(2026, 12, 17, 9, 0, tzinfo=IST)
+        sent_payloads: list[dict] = []
+
+        class FakeBrevoSession:
+            def post(self, url: str, json=None, **kwargs):
+                sent_payloads.append(json or {})
+                return FakeResponse(url, json_data={"messageId": "1"})
+
+        monkeypatch.delenv("SENDER_EMAIL", raising=False)
+        monkeypatch.setenv("SMTP_USER", "sender@example.com")
+        monkeypatch.setenv("BREVO_API_KEY", "brevo-key")
+        monkeypatch.delenv("TO_EMAIL", raising=False)
+
+        brevo = BrevoClient(session=FakeBrevoSession())
+        brevo.send([], now)
+        assert sent_payloads[0]["sender"]["email"] == "sender@example.com"
+        assert sent_payloads[0]["to"] == [{"email": "dheeraj8428@gmail.com"}]
+
+        monkeypatch.setenv("TO_EMAIL", "dest@gmail.com")
+        brevo.send([], now)
+        assert sent_payloads[1]["to"] == [{"email": "dest@gmail.com"}]

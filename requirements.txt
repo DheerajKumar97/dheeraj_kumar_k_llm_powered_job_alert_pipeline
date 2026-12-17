@@ -1,0 +1,4 @@
+requests>=2.32
+beautifulsoup4>=4.12
+openai>=1.50
+openpyxl>=3.1

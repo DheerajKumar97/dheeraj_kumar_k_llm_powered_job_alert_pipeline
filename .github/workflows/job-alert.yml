@@ -1,0 +1,65 @@
+name: job-alert
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Send even if already sent for this slot (testing)
+        type: boolean
+        default: false
+  schedule:
+    - cron: "17 7 * * *"
+      timezone: "Asia/Kolkata"
+    - cron: "17 22 * * *"
+      timezone: "Asia/Kolkata"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: job-alert
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Restore state cache
+        uses: actions/cache/restore@v6
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}
+          restore-keys: state-
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run job alert pipeline
+        run: python main.py
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY || secrets.OPEN_API_KEY }}
+          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+          BREVO_API_KEY: ${{ secrets.BREVO_API_KEY }}
+          SENDER_EMAIL: ${{ secrets.SENDER_EMAIL || secrets.SMTP_USER }}
+          TO_EMAIL: ${{ secrets.TO_EMAIL || vars.TO_EMAIL || 'dheeraj8428@gmail.com' }}
+          ROLE_KEYWORDS: ${{ vars.ROLE_KEYWORDS }}
+          OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
+          TAVILY_BUDGET: ${{ vars.TAVILY_BUDGET }}
+          FORCE: ${{ inputs.force }}
+
+      - name: Save state cache
+        uses: actions/cache/save@v6
+        if: always()
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}
