@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
 import html
 import re
 from typing import Any, Callable, Optional, Sequence, TypeVar
@@ -61,6 +62,9 @@ PRIORITY_ROLES: dict[int, tuple[str, ...]] = {
 }
 
 _DATETIME_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_HOURS_AGO_RE = re.compile(r"\b(\d{1,2})\s+hours?\s+ago\b", re.I)
+_DAYS_AGO_RE = re.compile(r"\b(\d{1,2})\s+days?\s+ago\b(?!\s*\+)", re.I)
 _BANGALORE_RE = re.compile(r"\b(?:bangalore|bengaluru)\b")
 _REMOTE_INDICATOR_RE = re.compile(r"\b(?:remote|work\s+from\s+home|wfh|telecommute)\b")
 _ALLOWED_REMOTE_PHRASES = (
@@ -218,37 +222,73 @@ def extract_experience_level(
     return "Not specified"
 
 
-def parse_posted_time(value: Any) -> Optional[datetime]:
-    """Parse an exact posted date+time value and convert it to IST.
+def parse_posted_time_info(
+    value: Any,
+    now: Optional[datetime] = None,
+) -> tuple[Optional[datetime], bool]:
+    """Parse an exact, date-only, or relative posted timestamp into IST.
 
-    Date-only strings and naive datetimes without timezone offsets are rejected.
+    Returns (posted_ist_datetime, is_exact_time). Naive datetimes without timezone
+    and non-date strings are rejected.
     """
     if value is None or isinstance(value, bool):
-        return None
+        return None, False
 
     if isinstance(value, (int, float)):
         if value >= 1_000_000_000_000:
-            return datetime.fromtimestamp(value / 1000.0, tz=IST)
+            return datetime.fromtimestamp(value / 1000.0, tz=IST), True
         if value >= 1_000_000_000:
-            return datetime.fromtimestamp(float(value), tz=IST)
-        return None
+            return datetime.fromtimestamp(float(value), tz=IST), True
+        return None, False
 
     if not isinstance(value, str):
-        return None
+        return None, False
 
     s = value.strip()
-    if not s or not _DATETIME_PREFIX_RE.match(s):
-        return None
+    if not s:
+        return None, False
+
+    if _DATETIME_PREFIX_RE.match(s):
+        try:
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        except ValueError:
+            return None, False
+        if dt.tzinfo is None:
+            return None, False
+        return dt.astimezone(IST), True
+
+    if _DATE_ONLY_RE.match(s):
+        try:
+            dt = datetime.fromisoformat(s)
+        except ValueError:
+            return None, False
+        return dt.replace(tzinfo=IST), False
+
+    if now is not None:
+        now_ist = now.astimezone(IST) if now.tzinfo else now.replace(tzinfo=IST)
+        today_start = now_ist.replace(hour=0, minute=0, second=0, microsecond=0)
+        if re.search(r"\bposted\s+today\b|\btoday\b", s, re.I):
+            return today_start, False
+        if re.search(r"\bposted\s+yesterday\b|\byesterday\b", s, re.I):
+            return today_start - timedelta(days=1), False
+        if m := _HOURS_AGO_RE.search(s):
+            return now_ist - timedelta(hours=int(m.group(1))), True
+        if "+" not in s:
+            if m := _DAYS_AGO_RE.search(s):
+                return today_start - timedelta(days=int(m.group(1))), False
 
     try:
-        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
-    except ValueError:
-        return None
+        dt_rfc = parsedate_to_datetime(s)
+    except (TypeError, ValueError, IndexError):
+        return None, False
+    if dt_rfc.tzinfo is None:
+        return None, False
+    return dt_rfc.astimezone(IST), True
 
-    if dt.tzinfo is None:
-        return None
 
-    return dt.astimezone(IST)
+def parse_posted_time(value: Any, now: Optional[datetime] = None) -> Optional[datetime]:
+    """Parse a posted date/time value and convert it to IST."""
+    return parse_posted_time_info(value, now=now)[0]
 
 
 def normalize_location(text: Optional[str]) -> Optional[str]:
@@ -280,7 +320,7 @@ def evaluate_job(
     max_age_days: int = 7,
     role_keywords: Sequence[str] = (),
 ) -> tuple[bool, Optional[str], Optional[int], Optional[str]]:
-    """Evaluate a website job against location, exact time, 7-day window, and role rules."""
+    """Evaluate a job against location, date/time, 7-day window, and role rules."""
     title = (job.get("title") or "").strip()
     url = (job.get("url") or "").strip()
     if not title or not url:
@@ -294,18 +334,26 @@ def evaluate_job(
     raw_posted = job.get("posted")
     if isinstance(raw_posted, datetime):
         posted = raw_posted.astimezone(IST) if raw_posted.tzinfo else None
+        is_exact_time = bool(job.get("is_exact_time", True))
     else:
-        posted = parse_posted_time(raw_posted)
+        posted, is_exact_time = parse_posted_time_info(raw_posted, now=now)
 
     if posted is None:
-        return False, None, None, "missing or date-only posted time"
+        return False, None, None, "missing or unparseable posted date"
 
     now_ist = now.astimezone(IST) if now.tzinfo else now.replace(tzinfo=IST)
-    delta = now_ist - posted
-    if delta < timedelta(0):
-        return False, None, None, "posted time is in the future"
-    if delta > timedelta(days=max_age_days):
-        return False, None, None, f"older than {max_age_days} days"
+    if is_exact_time:
+        delta = now_ist - posted
+        if delta < timedelta(0):
+            return False, None, None, "posted time is in the future"
+        if delta > timedelta(days=max_age_days):
+            return False, None, None, f"older than {max_age_days} days"
+    else:
+        day_diff = (now_ist.date() - posted.date()).days
+        if day_diff < 0:
+            return False, None, None, "posted date is in the future"
+        if day_diff > max_age_days:
+            return False, None, None, f"older than {max_age_days} days"
 
     role_priority, _ = match_role_priority(title, role_keywords)
     if role_priority is None:
@@ -315,24 +363,43 @@ def evaluate_job(
     return True, location_label, role_priority, None
 
 
-def is_within_24_hours(posted: datetime, now: datetime) -> bool:
-    """Return True when posted is between 0 and 24 hours before now (inclusive)."""
+def is_within_24_hours(
+    posted: datetime,
+    now: datetime,
+    is_exact_time: bool = True,
+) -> bool:
+    """Return True when posted is within 24 hours (or today/yesterday for date-only)."""
     now_ist = now.astimezone(IST) if now.tzinfo else now.replace(tzinfo=IST)
     posted_ist = posted.astimezone(IST) if posted.tzinfo else posted.replace(tzinfo=IST)
+    if not is_exact_time:
+        return 0 <= (now_ist.date() - posted_ist.date()).days <= 1
     delta = now_ist - posted_ist
     return timedelta(0) <= delta <= timedelta(hours=24)
 
 
-def format_posted_ist(posted: datetime) -> str:
-    """Format an aware datetime in IST for email/CSV output."""
+def format_posted_ist(posted: datetime, is_exact_time: bool = True) -> str:
+    """Format an aware datetime in IST for email/CSV/Excel output."""
     posted_ist = posted.astimezone(IST) if posted.tzinfo else posted.replace(tzinfo=IST)
+    if not is_exact_time:
+        return f"{posted_ist.strftime('%d %b %Y')} (time not listed)"
     return posted_ist.strftime("%d %b %Y, %I:%M %p")
 
 
-def format_relative_posted(posted: datetime, now: datetime) -> str:
-    """Format relative age in hours, e.g. '3 hours before'."""
+def format_relative_posted(
+    posted: datetime,
+    now: datetime,
+    is_exact_time: bool = True,
+) -> str:
+    """Format relative age in hours or days."""
     now_ist = now.astimezone(IST) if now.tzinfo else now.replace(tzinfo=IST)
     posted_ist = posted.astimezone(IST) if posted.tzinfo else posted.replace(tzinfo=IST)
+    if not is_exact_time:
+        days = (now_ist.date() - posted_ist.date()).days
+        if days <= 0:
+            return "Today (time not listed)"
+        if days == 1:
+            return "1 day ago"
+        return f"{days} days ago"
     hours = int((now_ist - posted_ist).total_seconds() // 3600)
     if hours <= 0:
         return "Less than 1 hour before"

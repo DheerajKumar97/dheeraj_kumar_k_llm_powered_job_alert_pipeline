@@ -17,7 +17,7 @@ from job_alert.rules import (
     format_relative_posted,
     format_role_priority,
     is_within_24_hours,
-    parse_posted_time,
+    parse_posted_time_info,
     sort_jobs_by_priority_and_date,
     sort_jobs_newest_first,
 )
@@ -25,6 +25,7 @@ from job_alert.sources import (
     confirm_external_listing,
     discover_company_profile,
     fetch_official_jobs,
+    search_board_fallback_jobs,
 )
 from job_alert.state import StateStore, compute_slot
 
@@ -110,28 +111,33 @@ def _build_row(
 ) -> tuple[Optional[list[str]], Optional[str]]:
     """Build and validate an output row matching EMAIL_COLUMNS."""
     website = (profile.get("website") or "").strip()
-    official_email = (profile.get("official_email") or "").strip()
+    official_email = (profile.get("official_email") or "").strip() or "Not publicly listed"
     hr_email = (profile.get("hr_email") or "").strip() or "Not publicly listed"
     location_label = (job.get("location_label") or "").strip()
     posted = job["posted"]
+    is_exact_time = bool(job.get("is_exact_time", True))
     experience = (job.get("experience") or "").strip() or extract_experience_level(job["title"])
     priority_label = format_role_priority(job.get("role_priority"))
+    is_website_job = bool(job.get("is_website_job", True))
 
-    source_labels = ["Website"]
+    source_labels: list[str] = []
+    if is_website_job:
+        source_labels.append("Website")
     if links.get("linkedin"):
         source_labels.append("LinkedIn")
     if links.get("naukri"):
         source_labels.append("Naukri")
     posted_source = ", ".join(source_labels)
+    website_job_link = job["url"] if is_website_job else "-"
 
-    posted_ist = format_posted_ist(posted)
-    within_24h = "Yes" if is_within_24_hours(posted, now) else "No"
-    relative_posted = format_relative_posted(posted, now)
+    posted_ist = format_posted_ist(posted, is_exact_time=is_exact_time)
+    within_24h = "Yes" if is_within_24_hours(posted, now, is_exact_time=is_exact_time) else "No"
+    relative_posted = format_relative_posted(posted, now, is_exact_time=is_exact_time)
 
     mandatory = [
         company_name,
         website,
-        job["url"],
+        website_job_link,
         job["title"],
         experience,
         posted_source,
@@ -146,7 +152,7 @@ def _build_row(
     return [
         company_name,
         website,
-        job["url"],
+        website_job_link,
         links.get("linkedin", "-"),
         links.get("naukri", "-"),
         job["title"],
@@ -201,14 +207,19 @@ def run_pipeline(
 
             try:
                 profile = discover_company_profile(raw_row, store, http, tavily, now)
-                if not profile or not profile.get("website") or not profile.get("official_email"):
+                if not profile or not profile.get("website"):
                     if not profile and tavily.remaining_budget <= 0:
                         logger(f"SKIP {name}: Tavily budget exhausted during website discovery")
                     else:
-                        logger(f"SKIP {name}: website or official email not found")
+                        logger(f"SKIP {name}: website not found")
                     continue
 
                 raw_jobs = fetch_official_jobs(profile, http)
+                is_fallback = False
+                if not raw_jobs and tavily.remaining_budget > 0:
+                    raw_jobs = search_board_fallback_jobs(name, tavily, now)
+                    is_fallback = bool(raw_jobs)
+
                 matching_jobs: list[dict[str, Any]] = []
                 for job in raw_jobs:
                     ok, loc_label, role_priority, skip_reason = evaluate_job(
@@ -220,17 +231,20 @@ def run_pipeline(
                     if not ok:
                         logger(f"SKIP {name} | {job.get('title') or '<untitled>'}: {skip_reason}")
                         continue
-                    posted_dt = (
-                        job["posted"]
-                        if hasattr(job.get("posted"), "tzinfo")
-                        else parse_posted_time(job.get("posted"))
-                    )
+                    raw_posted = job.get("posted")
+                    if hasattr(raw_posted, "tzinfo"):
+                        posted_dt = raw_posted
+                        is_exact = bool(job.get("is_exact_time", True))
+                    else:
+                        posted_dt, is_exact = parse_posted_time_info(raw_posted, now=now)
                     matching_jobs.append(
                         {
                             **job,
                             "posted": posted_dt,
+                            "is_exact_time": is_exact,
                             "location_label": loc_label,
                             "role_priority": role_priority,
+                            "is_website_job": bool(job.get("is_website_job", not is_fallback)),
                         }
                     )
 
@@ -242,7 +256,8 @@ def run_pipeline(
                     )
 
                 kept = matching_jobs[: config.max_jobs_per_company]
-                logger(f"{name}: {len(kept)} recent matching website jobs (from {len(raw_jobs)} fetched)")
+                source_kind = "board fallback" if is_fallback else "website"
+                logger(f"{name}: {len(kept)} recent matching {source_kind} jobs (from {len(raw_jobs)} fetched)")
                 for job in kept:
                     candidates.append((name, profile, job))
             except Exception as exc:
@@ -254,23 +269,36 @@ def run_pipeline(
             posted_fn=lambda item: item[2]["posted"],
         )
 
+        seen_rows: set[tuple[str, str, str]] = set()
         for name, profile, job in candidates:
-            try:
-                links, skip_reason = confirm_external_listing(
-                    name, job, store, tavily, openai_matcher, now
-                )
-            except Exception as exc:
-                logger(f"ERROR {name} | {job['title']}: {type(exc).__name__}: {exc}")
+            dedupe_key = (
+                name.lower(),
+                job["title"].strip().lower(),
+                (job.get("location_label") or "").lower(),
+            )
+            if dedupe_key in seen_rows:
                 continue
 
-            if not links:
-                logger(f"SKIP {name} | {job['title']}: {skip_reason or 'not confirmed on LinkedIn or Naukri'}")
-                continue
+            if job.get("is_website_job", True):
+                links: dict[str, str] = {}
+                try:
+                    links, skip_reason = confirm_external_listing(
+                        name, job, store, tavily, openai_matcher, now
+                    )
+                    if not links and skip_reason:
+                        logger(f"INFO {name} | {job['title']}: {skip_reason} (keeping Website post)")
+                except Exception as exc:
+                    logger(f"WARN {name} | {job['title']}: external confirmation failed ({type(exc).__name__}: {exc})")
+            else:
+                board = job.get("source_board")
+                ext_url = job.get("external_url") or job.get("url")
+                links = {board: ext_url} if board in ("linkedin", "naukri") and ext_url else {}
 
             row, row_err = _build_row(name, profile, job, links, now)
             if row is None:
                 logger(f"SKIP {name} | {job['title']}: {row_err}")
                 continue
+            seen_rows.add(dedupe_key)
             rows.append(row)
 
         emailer.send(rows, now)

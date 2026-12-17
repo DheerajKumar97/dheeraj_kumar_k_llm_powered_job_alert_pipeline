@@ -24,6 +24,8 @@ _ATS_PATTERNS = {
     "greenhouse": re.compile(r"(?:boards|job-boards)(?:\.eu)?\.greenhouse\.io/(?:embed/job_board\?for=)?([\w-]+)"),
     "lever": re.compile(r"jobs(?:\.eu)?\.lever\.co/([\w-]+)"),
     "ashby": re.compile(r"jobs\.ashbyhq\.com/([\w.-]+)"),
+    "smartrecruiters": re.compile(r"jobs\.smartrecruiters\.com/([\w.-]+)"),
+    "workday": re.compile(r"https?://([\w-]+)\.(wd\d+)\.myworkdayjobs\.com/(?:[a-z]{2}-[A-Z]{2}/)?([\w-]+)"),
 }
 _AGGREGATOR_DOMAINS = {
     "linkedin.com",
@@ -404,6 +406,69 @@ def fetch_official_jobs(profile: dict[str, str], http_client: HttpClient) -> lis
                 )
             return results
 
+    if m := _ATS_PATTERNS["smartrecruiters"].search(haystack):
+        company_id = m.group(1)
+        api_resp = http_client.get(
+            f"https://api.smartrecruiters.com/v1/companies/{company_id}/postings?limit=100"
+        )
+        if api_resp:
+            data = api_resp.json().get("content", [])
+            results = []
+            for j in data:
+                if not isinstance(j, dict):
+                    continue
+                loc_obj = j.get("location") or {}
+                city = (loc_obj.get("city") or "").strip()
+                region = (loc_obj.get("region") or "").strip()
+                country = (loc_obj.get("country") or "").strip().lower()
+                country_label = "India" if country == "in" else country
+                loc_parts = [p for p in (city, region, country_label) if p]
+                if loc_obj.get("remote"):
+                    loc_parts.append("Remote")
+                title = j.get("name") or ""
+                exp_obj = j.get("experienceLevel") or {}
+                exp_label = exp_obj.get("label") if isinstance(exp_obj, dict) else ""
+                job_id = j.get("id") or ""
+                job_url = f"https://jobs.smartrecruiters.com/{company_id}/{job_id}" if job_id else ""
+                results.append(
+                    {
+                        "title": title,
+                        "location": ", ".join(loc_parts),
+                        "url": job_url,
+                        "posted": j.get("releasedDate"),
+                        "experience": extract_experience_level(title, str(exp_label or "")),
+                    }
+                )
+            return results
+
+    if m := _ATS_PATTERNS["workday"].search(haystack):
+        tenant, wd_num, site = m.group(1), m.group(2), m.group(3)
+        base_host = f"https://{tenant}.{wd_num}.myworkdayjobs.com"
+        api_resp = http_client.post(
+            f"{base_host}/wday/cxs/{tenant}/{site}/jobs",
+            json={"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": ""},
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+        )
+        if api_resp:
+            data = api_resp.json().get("jobPostings", [])
+            results = []
+            for j in data:
+                if not isinstance(j, dict):
+                    continue
+                title = j.get("title") or ""
+                ext_path = j.get("externalPath") or ""
+                job_url = f"{base_host}/en-US/{site}{ext_path}" if ext_path else ""
+                results.append(
+                    {
+                        "title": title,
+                        "location": j.get("locationsText") or "",
+                        "url": job_url,
+                        "posted": j.get("postedOn"),
+                        "experience": extract_experience_level(title),
+                    }
+                )
+            return results
+
     if not resp:
         return []
 
@@ -428,7 +493,7 @@ def fetch_official_jobs(profile: dict[str, str], http_client: HttpClient) -> lis
         if not re.search(r"/(?:job|jobs|position|positions|opening|openings|career|careers)/.+", parsed_link.path, re.I):
             continue
         seen_urls.add(link)
-        if len(seen_urls) > 20:
+        if len(seen_urls) > 12:
             break
         detail = http_client.get(link)
         if detail:
@@ -495,3 +560,102 @@ def confirm_external_listing(
     if not links:
         return links, "not confirmed on LinkedIn or Naukri"
     return links, None
+
+
+_SNIPPET_DATE_RE = re.compile(
+    r"\b(?:posted\s+today|posted\s+yesterday|\d{1,2}\s+(?:hours?|days?)\s+ago)\b(?!\s*\+)",
+    re.I,
+)
+
+
+def _clean_board_title(raw_title: str, company_name: str) -> str:
+    """Clean LinkedIn/Naukri search title suffixes down to the job role title."""
+    cleaned = raw_title.strip()
+    cleaned = re.sub(r"\s*[\-|–]\s*(?:LinkedIn|Naukri\.com).*$", "", cleaned, flags=re.I)
+    if " hiring " in cleaned.lower():
+        m = re.search(r"\bhiring\s+(.+?)(?:\s+in\s+.+)?$", cleaned, flags=re.I)
+        if m:
+            cleaned = m.group(1).strip()
+    if re.search(rf"^{re.escape(company_name)}\s*[:\-–|]\s*", cleaned, flags=re.I):
+        cleaned = re.sub(rf"^{re.escape(company_name)}\s*[:\-–|]\s*", "", cleaned, flags=re.I)
+    return cleaned.strip() or raw_title.strip()
+
+
+def _extract_board_location(combined_text: str) -> str:
+    if re.search(r"\b(?:bangalore|bengaluru)\b", combined_text, re.I):
+        return "Bangalore"
+    if re.search(
+        r"\b(?:remote\s*(?:-|–|\(|in)?\s*india|india\s*(?:-|–|\()?remote|work\s+from\s+home)\b",
+        combined_text,
+        re.I,
+    ):
+        return "Remote - India"
+    return ""
+
+
+def search_board_fallback_jobs(
+    company_name: str,
+    tavily_client: TavilyClient,
+    now: datetime,
+) -> list[dict[str, Any]]:
+    """Fallback: search LinkedIn/Naukri via Tavily (time_range='week') for target roles."""
+    query = (
+        f'"{company_name}" '
+        '("Power BI" OR "Tableau" OR "BI Engineer" OR "BI Analyst" OR '
+        '"Data Analyst" OR "Analytics Engineer" OR "Data Engineer") '
+        '("Bangalore" OR "Bengaluru" OR "Remote")'
+    )
+    results = tavily_client.search(
+        query,
+        now,
+        domains=["linkedin.com", "naukri.com"],
+        time_range="week",
+    )
+    if not results:
+        return []
+
+    tokens = [t for t in re.findall(r"[a-z0-9]+", company_name.lower()) if len(t) >= 3]
+    primary_token = tokens[0] if tokens else company_name.strip().lower()
+
+    jobs: list[dict[str, Any]] = []
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        url = (item.get("url") or "").strip()
+        if not url:
+            continue
+
+        if _is_valid_external_candidate(url, "linkedin.com", "/jobs/view/"):
+            source = "linkedin"
+        elif _is_valid_external_candidate(url, "naukri.com", "/job-listings-"):
+            source = "naukri"
+        else:
+            continue
+
+        raw_title = (item.get("title") or "").strip()
+        snippet = (item.get("content") or "").strip()
+        combined = f"{raw_title} {snippet} {url}"
+        if primary_token and primary_token not in combined.lower():
+            continue
+
+        clean_title = _clean_board_title(raw_title, company_name)
+        location = _extract_board_location(f"{raw_title} {snippet}")
+
+        posted: Any = item.get("published_date")
+        if not posted:
+            if m := _SNIPPET_DATE_RE.search(snippet):
+                posted = m.group(0)
+
+        jobs.append(
+            {
+                "title": clean_title,
+                "location": location,
+                "url": url,
+                "posted": posted,
+                "experience": extract_experience_level(clean_title, snippet),
+                "is_website_job": False,
+                "source_board": source,
+                "external_url": url,
+            }
+        )
+    return jobs

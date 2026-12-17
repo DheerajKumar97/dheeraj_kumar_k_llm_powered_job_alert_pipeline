@@ -20,6 +20,7 @@ from job_alert.rules import (
     match_role_priority,
     normalize_location,
     parse_posted_time,
+    parse_posted_time_info,
     sanitize_csv_cell,
     sort_jobs_by_priority_and_date,
     sort_jobs_newest_first,
@@ -138,13 +139,35 @@ class TestLocationRules:
 
 
 class TestDateTimeAndInclusion:
-    def test_parse_posted_time_rejects_date_only_and_naive(self) -> None:
-        assert parse_posted_time("2026-12-16") is None
-        assert parse_posted_time("2026-12-16T10:30:00") is None
-        assert parse_posted_time(True) is None
-        assert parse_posted_time(False) is None
-        assert parse_posted_time("") is None
-        assert parse_posted_time(None) is None
+    def test_parse_posted_time_info_supports_exact_date_only_rfc_and_relative(self) -> None:
+        now = datetime(2026, 12, 17, 10, 0, tzinfo=IST)
+
+        # Reject naive datetimes, booleans, empty, and 30+ days ago
+        assert parse_posted_time_info("2026-12-16T10:30:00") == (None, False)
+        assert parse_posted_time_info(True) == (None, False)
+        assert parse_posted_time_info(False) == (None, False)
+        assert parse_posted_time_info("") == (None, False)
+        assert parse_posted_time_info(None) == (None, False)
+        assert parse_posted_time_info("Posted 30+ Days Ago", now=now) == (None, False)
+
+        # Date-only ISO string
+        dt_only, is_exact = parse_posted_time_info("2026-12-16", now=now)
+        assert dt_only == datetime(2026, 12, 16, 0, 0, tzinfo=IST)
+        assert is_exact is False
+
+        # RFC 2822 (Tavily published_date)
+        dt_rfc, is_exact_rfc = parse_posted_time_info("Thu, 17 Dec 2026 01:30:00 GMT")
+        assert dt_rfc == datetime(2026, 12, 17, 7, 0, tzinfo=IST)
+        assert is_exact_rfc is True
+
+        # Workday relative strings
+        dt_today, exact_today = parse_posted_time_info("Posted Today", now=now)
+        assert dt_today == datetime(2026, 12, 17, 0, 0, tzinfo=IST)
+        assert exact_today is False
+
+        dt_2d, exact_2d = parse_posted_time_info("Posted 2 Days Ago", now=now)
+        assert dt_2d == datetime(2026, 12, 15, 0, 0, tzinfo=IST)
+        assert exact_2d is False
 
     def test_parse_posted_time_converts_utc_and_epoch_ms_to_ist(self) -> None:
         dt = parse_posted_time("2026-12-17T01:30:00Z")
@@ -156,7 +179,7 @@ class TestDateTimeAndInclusion:
         dt_ms = parse_posted_time(epoch_ms)
         assert dt_ms == dt
 
-    def test_evaluate_job_7_day_boundary_future_and_priority(self) -> None:
+    def test_evaluate_job_7_day_boundary_date_only_future_and_priority(self) -> None:
         now = datetime(2026, 12, 17, 10, 0, tzinfo=IST)
 
         ok_recent, loc, prio, reason = evaluate_job(
@@ -172,6 +195,20 @@ class TestDateTimeAndInclusion:
         assert loc == "Bangalore"
         assert prio == 1
         assert reason is None
+
+        ok_date_only, loc_do, prio_do, reason_do = evaluate_job(
+            {
+                "title": "Power BI Developer",
+                "url": "https://example.com/jobs/1b",
+                "location": "Bengaluru",
+                "posted": "2026-12-15",
+            },
+            now=now,
+        )
+        assert ok_date_only is True
+        assert loc_do == "Bangalore"
+        assert prio_do == 1
+        assert reason_do is None
 
         ok_old, _, _, reason_old = evaluate_job(
             {
@@ -215,13 +252,17 @@ class TestDateTimeAndInclusion:
         p_24h = now - timedelta(hours=24)
         p_25h = now - timedelta(hours=25)
         p_20m = now - timedelta(minutes=20)
+        p_date_only = datetime(2026, 12, 16, 0, 0, tzinfo=IST)
 
         assert is_within_24_hours(p_3h, now) is True
         assert is_within_24_hours(p_24h, now) is True
         assert is_within_24_hours(p_25h, now) is False
+        assert is_within_24_hours(p_date_only, now, is_exact_time=False) is True
         assert format_relative_posted(p_3h, now) == "3 hours before"
         assert format_relative_posted(p_20m, now) == "Less than 1 hour before"
+        assert format_relative_posted(p_date_only, now, is_exact_time=False) == "1 day ago"
         assert format_posted_ist(p_3h) == "17 Dec 2026, 07:00 AM"
+        assert format_posted_ist(p_date_only, is_exact_time=False) == "16 Dec 2026 (time not listed)"
 
     def test_sort_jobs_newest_first_and_by_priority(self) -> None:
         t1 = datetime(2026, 12, 15, 9, 0, tzinfo=IST)

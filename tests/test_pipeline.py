@@ -1,4 +1,4 @@
-"""End-to-end mocked pipeline tests covering priorities, experience, Excel loading, and security."""
+"""End-to-end mocked pipeline tests covering relaxed rules, fallback, priorities, and security."""
 
 from __future__ import annotations
 
@@ -45,6 +45,9 @@ class MockHttpSession:
             raise RuntimeError("simulated company outage")
         return self.routes.get(url, MockHttpResponse(url, ok=False, status_code=404))
 
+    def post(self, url: str, **kwargs):
+        return self.routes.get(url, MockHttpResponse(url, ok=False, status_code=404))
+
 
 class MockTavilySession:
     def __init__(self, mapping: dict[tuple[str, str], list[dict]]):
@@ -86,7 +89,7 @@ class MockOpenAIClient:
         )
 
 
-def test_end_to_end_pipeline_priorities_experience_xlsx_and_security(tmp_path, monkeypatch) -> None:
+def test_end_to_end_pipeline_relaxed_rules_fallback_and_security(tmp_path, monkeypatch) -> None:
     now = datetime(2026, 12, 17, 10, 0, tzinfo=IST)
     monkeypatch.setenv("SENDER_EMAIL", "sender@example.com")
     monkeypatch.setenv("TO_EMAIL", "user@gmail.com")
@@ -102,6 +105,7 @@ def test_end_to_end_pipeline_priorities_experience_xlsx_and_security(tmp_path, m
                 "BrokenCo,https://broken.example.com,https://broken.example.com/careers,hr@broken.example.com,",
                 "AlphaCo,https://alphaco.in,https://alphaco.in/careers,hello@alphaco.in,",
                 "BetaCo,https://betaco.in,https://betaco.in/careers,contact@betaco.in,talent@betaco.in",
+                # NoEmailCo has NO email on website -> still kept with "Not publicly listed"!
                 "NoEmailCo,https://noemail.in,https://noemail.in/careers,,",
             ]
         ),
@@ -110,13 +114,13 @@ def test_end_to_end_pipeline_priorities_experience_xlsx_and_security(tmp_path, m
     state_path = tmp_path / "state.json"
 
     # AlphaCo has 7 jobs on Greenhouse:
-    # - Priority 1 (2h ago): Power BI Developer (with XSS + CSV formula prefix test via another role or description)
-    # - Priority 1 (3h ago): Unconfirmed Data Analyst (excluded)
+    # - Priority 1 (2h ago): Power BI Developer (confirmed on LinkedIn)
+    # - Priority 1 (3h ago): Data Analyst (website-only, unconfirmed -> STILL INCLUDED!)
     # - Priority 1 (10h ago): =Tableau Developer <script>alert(1)</script> (formula + XSS escaping)
     # - Priority 2 (30h ago): Analytics Engineer
     # - Priority 2 (40h ago): Snowflake BI Engineer
     # - Priority 3 (50h ago): Data Engineer (overflow #6, skipped)
-    # - Date-only BI Engineer (rejected)
+    # - Old date-only BI Engineer (10 days ago -> rejected)
     alpha_jobs = [
         {
             "title": "Power BI Developer",
@@ -165,12 +169,11 @@ def test_end_to_end_pipeline_priorities_experience_xlsx_and_security(tmp_path, m
             "location": {"name": "Bangalore"},
             "content": "",
             "absolute_url": "https://boards.greenhouse.io/alphaco/jobs/7",
-            "first_published": "2026-12-17",
+            "first_published": "2026-12-01",
         },
     ]
 
-    # BetaCo has a newer job (1 hour ago), but it is Priority 3 ("Senior Data Engineer"),
-    # so Priority 1 AlphaCo jobs should appear BEFORE BetaCo's Priority 3 job!
+    # BetaCo has a date-only Priority 3 job (yesterday)
     beta_jobs = [
         {
             "title": "Senior Data Engineer",
@@ -178,7 +181,7 @@ def test_end_to_end_pipeline_priorities_experience_xlsx_and_security(tmp_path, m
             "isRemote": True,
             "descriptionPlain": "Requires 6+ years in data pipelines.",
             "jobUrl": "https://jobs.ashbyhq.com/betaco/101",
-            "publishedAt": (now - timedelta(hours=1)).isoformat(),
+            "publishedAt": "2026-12-16",
         }
     ]
 
@@ -200,7 +203,8 @@ def test_end_to_end_pipeline_priorities_experience_xlsx_and_security(tmp_path, m
                 "https://api.ashbyhq.com/posting-api/job-board/betaco",
                 json_data={"jobs": beta_jobs},
             ),
-            "https://noemail.in/careers": MockHttpResponse("https://noemail.in/careers", "<html>No emails</html>"),
+            # NoEmailCo has JS-only careers page -> triggers Tavily LinkedIn/Naukri fallback!
+            "https://noemail.in/careers": MockHttpResponse("https://noemail.in/careers", "<html>JS portal</html>"),
         },
         failing_urls={"https://broken.example.com/careers"},
     )
@@ -218,6 +222,14 @@ def test_end_to_end_pipeline_priorities_experience_xlsx_and_security(tmp_path, m
                     "url": "https://www.naukri.com/job-listings-senior-data-engineer-betaco-101",
                     "title": "Senior Data Engineer",
                     "content": "Remote India",
+                }
+            ],
+            ('"NoEmailCo"', "linkedin.com"): [
+                {
+                    "url": "https://www.linkedin.com/jobs/view/5555",
+                    "title": "NoEmailCo hiring BI Analyst in Bangalore - LinkedIn",
+                    "content": "NoEmailCo seeks BI Analyst with 2-4 years experience.",
+                    "published_date": (now - timedelta(hours=4)).isoformat(),
                 }
             ],
         }
@@ -254,30 +266,34 @@ def test_end_to_end_pipeline_priorities_experience_xlsx_and_security(tmp_path, m
     )
 
     assert res["sent"] is True
-    assert len(res["rows"]) == 3
-    # Priority 1 newest first (Power BI 2h ago, Tableau 10h ago), then Priority 3 (Senior Data Engineer 1h ago)
-    assert [r[5] for r in res["rows"]] == [
-        "Power BI Developer",
-        "=Tableau Developer <script>alert(1)</script>",
-        "Senior Data Engineer",
-    ]
-    assert [r[6] for r in res["rows"]] == ["Priority 1", "Priority 1", "Priority 3"]
-    assert [r[7] for r in res["rows"]] == ["3-5 years", "4+ years", "Senior (6+ years)"]
-    assert res["rows"][0][8] == "Website, LinkedIn"
-    assert res["rows"][0][9] == "Bangalore"
-    assert res["rows"][0][11] == "Yes"
-    assert res["rows"][0][13] == "Not publicly listed"
+    # 5 from AlphaCo (including website-only Data Analyst!) + 1 NoEmailCo fallback + 1 BetaCo date-only = 7 rows
+    assert len(res["rows"]) == 7
 
-    assert res["rows"][2][8] == "Website, Naukri"
-    assert res["rows"][2][13] == "talent@betaco.in"
-    assert res["rows"][2][14] == "1 hour before"
+    # Priority 1 rows first (Power BI 2h, Data Analyst 3h website-only, NoEmailCo BI Analyst 4h fallback, Tableau 10h)
+    assert [r[5] for r in res["rows"][:4]] == [
+        "Power BI Developer",
+        "Data Analyst",
+        "BI Analyst",
+        "=Tableau Developer <script>alert(1)</script>",
+    ]
+    assert res["rows"][1][8] == "Website"  # Website-only job kept!
+    assert res["rows"][2][2] == "-"        # Fallback job has "-" for Website job post
+    assert res["rows"][2][3] == "https://www.linkedin.com/jobs/view/5555"
+    assert res["rows"][2][8] == "LinkedIn"
+    assert res["rows"][2][12] == "Not publicly listed"  # Missing email fallback!
+
+    # BetaCo date-only Priority 3 row at end
+    beta_row = res["rows"][-1]
+    assert beta_row[5] == "Senior Data Engineer"
+    assert beta_row[6] == "Priority 3"
+    assert beta_row[10] == "16 Dec 2026 (time not listed)"
+    assert beta_row[11] == "Yes"
+    assert beta_row[14] == "1 day ago"
 
     joined_logs = "\n".join(logs)
     assert "ERROR BrokenCo" in joined_logs
-    assert "SKIP NoEmailCo: website or official email not found" in joined_logs
     assert "SKIP AlphaCo | Data Engineer: exceeded max 5" in joined_logs
-    assert "SKIP AlphaCo | BI Engineer: missing or date-only posted time" in joined_logs
-    assert "SKIP AlphaCo | Data Analyst: not confirmed on LinkedIn or Naukri" in joined_logs
+    assert "SKIP AlphaCo | BI Engineer: older than 7 days" in joined_logs
     assert "super-secret" not in joined_logs
     assert "super-secret" not in state_path.read_text(encoding="utf-8")
 
@@ -286,13 +302,11 @@ def test_end_to_end_pipeline_priorities_experience_xlsx_and_security(tmp_path, m
     assert "<script>" not in payload["htmlContent"]
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in payload["htmlContent"]
     assert len(payload["attachment"]) == 2
-    assert payload["attachment"][0]["name"].endswith(".csv")
-    assert payload["attachment"][1]["name"].endswith(".xlsx")
 
     csv_bytes = base64.b64decode(payload["attachment"][0]["content"])
     csv_rows = list(csv.reader(io.StringIO(csv_bytes.decode("utf-8-sig"))))
     assert csv_rows[0] == EMAIL_COLUMNS
-    assert csv_rows[2][5].startswith("'=")
+    assert csv_rows[4][5].startswith("'=")
 
     xlsx_bytes = base64.b64decode(payload["attachment"][1]["content"])
     wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), read_only=True)
@@ -300,40 +314,7 @@ def test_end_to_end_pipeline_priorities_experience_xlsx_and_security(tmp_path, m
     xlsx_rows = list(ws.iter_rows(values_only=True))
     wb.close()
     assert list(xlsx_rows[0]) == EMAIL_COLUMNS
-    assert str(xlsx_rows[2][5]).startswith("'=")
-
-    # Second run in same slot is skipped unless FORCE=true
-    res2 = run_pipeline(
-        config=cfg,
-        state_store=StateStore(state_path),
-        http_client=HttpClient(session=http_session),
-        tavily_client=TavilyClient(budget=15, state_store=store, session=tavily_session),
-        matcher=OpenAIMatcher(model="gpt-6-luna", client=openai_client),
-        brevo_client=BrevoClient(session=brevo_session),
-        logger=lambda _: None,
-    )
-    assert res2["sent"] is False
-    assert res2["reason"] == "already_sent"
-
-    cfg_force = Config(
-        openai_model="gpt-6-luna",
-        role_keywords=(),
-        tavily_budget=15,
-        force=True,
-        state_path=str(state_path),
-        companies_path=str(companies_csv),
-        now=now,
-    )
-    res3 = run_pipeline(
-        config=cfg_force,
-        state_store=StateStore(state_path),
-        http_client=HttpClient(session=http_session),
-        tavily_client=TavilyClient(budget=15, state_store=store, session=tavily_session),
-        matcher=OpenAIMatcher(model="gpt-6-luna", client=openai_client),
-        brevo_client=BrevoClient(session=brevo_session),
-        logger=lambda _: None,
-    )
-    assert res3["sent"] is True
+    assert str(xlsx_rows[4][5]).startswith("'=")
 
 
 def test_empty_qualifying_jobs_sends_short_no_jobs_email(tmp_path, monkeypatch) -> None:

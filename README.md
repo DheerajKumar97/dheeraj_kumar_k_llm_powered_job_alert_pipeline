@@ -10,9 +10,9 @@ flowchart TD
   B2["GitHub schedule backup (07:17 and 22:17 IST)"] --> B
   B --> C["companies.csv (CSV or Excel) + cached state.json"]
   C --> D["Company profile discovery (website, careers, official/HR emails)"]
-  D --> E["Official job fetch (Greenhouse / Lever / Ashby / schema.org JobPosting)"]
-  E --> F["Filter: Priority 1-3 roles, Bangalore or Remote, exact time (IST), <= 7 days"]
-  F --> G["Tavily Search (LinkedIn, then Naukri; budgeted & cached)"]
+  D --> E["Official job fetch (Greenhouse / Lever / Ashby / Workday / SmartRecruiters / JSON-LD)"]
+  E --> F["Filter: Priority 1-3 roles, Bangalore or Remote, <= 7 days (exact or date-only)"]
+  F --> G["Tavily Search (LinkedIn/Naukri confirm or board fallback; budgeted & cached)"]
   G --> H["OpenAI gpt-6-luna (strict JSON schema: same opening?)"]
   H --> I["Sort by Priority 1 -> 2 -> 3, newest first within each tier"]
   I --> J["Brevo API v3: HTML table + CSV & Excel (.xlsx) attachments to Gmail"]
@@ -27,6 +27,9 @@ When `ROLE_KEYWORDS` is unset, the pipeline filters and ranks roles in this exac
 - **Priority 3**: Senior Data Engineer, Data Engineer, Microsoft Fabric Data Engineer, Snowflake Data Engineer
 
 Set `ROLE_KEYWORDS` (comma-separated) in GitHub Repository Variables to override this default role filter.
+
+- **Official ATS & Fallback Sources**: Supports Greenhouse, Lever, Ashby, Workday CXS, SmartRecruiters, and `schema.org/JobPosting` JSON-LD, plus a `time_range="week"` LinkedIn/Naukri Tavily fallback when a company's career page returns 0 jobs.
+- **Resilient Inclusion Rules**: Keeps verified official-website jobs even if not yet indexed on LinkedIn/Naukri (`Job Posted Source = Website`), accepts date-only postings (`(time not listed)`), and records `"Not publicly listed"` when no company email is published on the site.
 
 ## Output Columns (HTML Table, `.csv`, and `.xlsx` Attachments)
 

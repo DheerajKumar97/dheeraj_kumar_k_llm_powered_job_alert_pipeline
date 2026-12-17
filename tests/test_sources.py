@@ -18,6 +18,7 @@ from job_alert.sources import (
     extract_schema_org_jobs,
     fetch_official_jobs,
     pick_official_website_deterministically,
+    search_board_fallback_jobs,
 )
 from job_alert.state import StateStore
 
@@ -39,13 +40,18 @@ class FakeResponse:
 
 
 class FakeHttpSession:
-    def __init__(self, routes: dict[str, FakeResponse]):
+    def __init__(self, routes: dict[str, FakeResponse], post_routes: dict[str, FakeResponse] | None = None):
         self.routes = routes
+        self.post_routes = post_routes or {}
         self.calls: list[str] = []
 
     def get(self, url: str, **kwargs):
         self.calls.append(url)
         return self.routes.get(url, FakeResponse(url, ok=False, status_code=404))
+
+    def post(self, url: str, **kwargs):
+        self.calls.append(url)
+        return self.post_routes.get(url, FakeResponse(url, ok=False, status_code=404))
 
 
 class FakeTavilySession:
@@ -224,6 +230,61 @@ class TestJobExtractors:
         assert ab_jobs[0]["location"] == "India Remote"
         assert ab_jobs[0]["experience"] == "2+ years"
 
+    def test_smartrecruiters_and_workday_extractors(self) -> None:
+        http = HttpClient(
+            session=FakeHttpSession(
+                routes={
+                    "https://sr.com/careers": FakeResponse(
+                        "https://sr.com/careers",
+                        '<a href="https://jobs.smartrecruiters.com/SRCo">Jobs</a>',
+                    ),
+                    "https://api.smartrecruiters.com/v1/companies/SRCo/postings?limit=100": FakeResponse(
+                        "https://api.smartrecruiters.com/v1/companies/SRCo/postings?limit=100",
+                        json_data={
+                            "content": [
+                                {
+                                    "id": "sr-1",
+                                    "name": "Power BI Developer",
+                                    "releasedDate": "2026-12-17T01:00:00Z",
+                                    "location": {"city": "Bengaluru", "region": "KA", "country": "in", "remote": False},
+                                    "experienceLevel": {"label": "Mid-Senior"},
+                                }
+                            ]
+                        },
+                    ),
+                    "https://wd.com/careers": FakeResponse(
+                        "https://wd.com/careers",
+                        '<a href="https://wdco.wd5.myworkdayjobs.com/en-US/Careers">Jobs</a>',
+                    ),
+                },
+                post_routes={
+                    "https://wdco.wd5.myworkdayjobs.com/wday/cxs/wdco/Careers/jobs": FakeResponse(
+                        "https://wdco.wd5.myworkdayjobs.com/wday/cxs/wdco/Careers/jobs",
+                        json_data={
+                            "jobPostings": [
+                                {
+                                    "title": "Senior Data Engineer",
+                                    "externalPath": "/job/Bengaluru/Senior-Data-Engineer_R123",
+                                    "locationsText": "Bangalore, India",
+                                    "postedOn": "Posted Today",
+                                }
+                            ]
+                        },
+                    )
+                },
+            )
+        )
+
+        sr_jobs = fetch_official_jobs({"website": "https://sr.com", "careers": "https://sr.com/careers"}, http)
+        assert sr_jobs[0]["title"] == "Power BI Developer"
+        assert sr_jobs[0]["location"] == "Bengaluru, KA, India"
+        assert sr_jobs[0]["url"] == "https://jobs.smartrecruiters.com/SRCo/sr-1"
+
+        wd_jobs = fetch_official_jobs({"website": "https://wd.com", "careers": "https://wd.com/careers"}, http)
+        assert wd_jobs[0]["title"] == "Senior Data Engineer"
+        assert wd_jobs[0]["posted"] == "Posted Today"
+        assert wd_jobs[0]["url"] == "https://wdco.wd5.myworkdayjobs.com/en-US/Careers/job/Bengaluru/Senior-Data-Engineer_R123"
+
     def test_schema_org_graph_and_telecommute_clean_location(self) -> None:
         html_doc = """
         <html><head>
@@ -350,3 +411,34 @@ class TestConfirmationAndOpenAIMatcher:
         monkeypatch.setenv("TO_EMAIL", "dest@gmail.com")
         brevo.send([], now)
         assert sent_payloads[1]["to"] == [{"email": "dest@gmail.com"}]
+
+    def test_search_board_fallback_jobs_filters_and_parses_time_range(self, tmp_path) -> None:
+        now = datetime(2026, 12, 17, 10, 0, tzinfo=IST)
+        store = StateStore(tmp_path / "state.json")
+        store.load()
+
+        tavily_session = FakeTavilySession(
+            {
+                "linkedin.com": [
+                    {
+                        "url": "https://www.linkedin.com/jobs/view/9001",
+                        "title": "Globant hiring Power BI Developer in Bengaluru, India - LinkedIn",
+                        "content": "Globant requires 3-5 years in Power BI.",
+                        "published_date": "Thu, 17 Dec 2026 02:00:00 GMT",
+                    },
+                    {
+                        "url": "https://www.naukri.com/job-listings-data-analyst-otherco-99",
+                        "title": "OtherCo hiring Data Analyst in Mumbai",
+                        "content": "Mumbai location, 2 days ago",
+                    },
+                ]
+            }
+        )
+        tavily = TavilyClient(budget=3, state_store=store, session=tavily_session, api_key="test")
+        jobs = search_board_fallback_jobs("Globant", tavily, now)
+        assert tavily_session.calls[0]["time_range"] == "week"
+        assert len(jobs) == 1
+        assert jobs[0]["title"] == "Power BI Developer"
+        assert jobs[0]["location"] == "Bangalore"
+        assert jobs[0]["source_board"] == "linkedin"
+        assert jobs[0]["experience"] == "3-5 years"

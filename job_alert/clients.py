@@ -22,9 +22,9 @@ from job_alert.state import StateStore
 
 
 class HttpClient:
-    """Thin HTTP GET wrapper with consistent timeout, User-Agent, and error handling."""
+    """Thin HTTP GET/POST wrapper with consistent timeout, User-Agent, and error handling."""
 
-    def __init__(self, session: Optional[Any] = None, timeout: int = 20) -> None:
+    def __init__(self, session: Optional[Any] = None, timeout: int = 8) -> None:
         self._session = session or requests
         self._timeout = timeout
 
@@ -36,6 +36,23 @@ class HttpClient:
             headers.update(extra_headers)
         try:
             resp = self._session.get(
+                url,
+                timeout=kwargs.pop("timeout", self._timeout),
+                headers=headers,
+                **kwargs,
+            )
+            return resp if resp.ok else None
+        except requests.RequestException:
+            return None
+
+    def post(self, url: str, **kwargs: Any) -> Optional[Any]:
+        """POST JSON/data to URL and return response when status is 2xx, else None."""
+        headers = {"User-Agent": "Mozilla/5.0 job-alert"}
+        extra_headers = kwargs.pop("headers", None)
+        if isinstance(extra_headers, dict):
+            headers.update(extra_headers)
+        try:
+            resp = self._session.post(
                 url,
                 timeout=kwargs.pop("timeout", self._timeout),
                 headers=headers,
@@ -68,9 +85,10 @@ class TavilyClient:
         query: str,
         now: datetime,
         domains: Optional[list[str]] = None,
+        time_range: Optional[str] = None,
     ) -> Optional[list[dict[str, Any]]]:
         """Search Tavily (or return cached results), respecting the per-run budget."""
-        cached = self._state_store.get_tavily_cache(query, domains, now)
+        cached = self._state_store.get_tavily_cache(query, domains, now, time_range=time_range)
         if cached is not None:
             return cached
 
@@ -88,6 +106,8 @@ class TavilyClient:
         if domains:
             body["include_domains"] = domains
             body["include_domains_mode"] = "restrict"
+        if time_range:
+            body["time_range"] = time_range
 
         resp = self._session.post(
             self.SEARCH_URL,
@@ -102,7 +122,7 @@ class TavilyClient:
         results = resp.json().get("results", [])
         if not isinstance(results, list):
             results = []
-        self._state_store.set_tavily_cache(query, domains, results, now)
+        self._state_store.set_tavily_cache(query, domains, results, now, time_range=time_range)
         return results
 
 

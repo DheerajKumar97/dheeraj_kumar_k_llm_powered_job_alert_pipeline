@@ -22,10 +22,15 @@ def compute_slot(now_ist: datetime) -> str:
     return f"{shifted.date()}-{'AM' if shifted.hour < 12 else 'PM'}"
 
 
-def _make_tavily_key(query: str, domains: Optional[list[str]]) -> str:
+def _make_tavily_key(
+    query: str,
+    domains: Optional[list[str]],
+    time_range: Optional[str] = None,
+) -> str:
     norm_query = " ".join(query.strip().lower().split())
     norm_domains = ",".join(sorted(d.strip().lower() for d in (domains or []) if d and d.strip()))
-    return f"{norm_domains}||{norm_query}"
+    norm_tr = (time_range or "").strip().lower()
+    return f"{norm_domains}|{norm_tr}||{norm_query}"
 
 
 class StateStore:
@@ -157,9 +162,10 @@ class StateStore:
         domains: Optional[list[str]],
         now: datetime,
         ttl_hours: int = 12,
+        time_range: Optional[str] = None,
     ) -> Optional[list[dict[str, Any]]]:
         """Return cached Tavily search results if present and within TTL."""
-        key = _make_tavily_key(query, domains)
+        key = _make_tavily_key(query, domains, time_range=time_range)
         entry = self.data["tavily_cache"].get(key)
         if not isinstance(entry, dict):
             return None
@@ -184,9 +190,10 @@ class StateStore:
         domains: Optional[list[str]],
         results: list[dict[str, Any]],
         now: datetime,
+        time_range: Optional[str] = None,
     ) -> None:
         """Cache Tavily search results under normalized query and domain list."""
-        key = _make_tavily_key(query, domains)
+        key = _make_tavily_key(query, domains, time_range=time_range)
         ref = now.astimezone(IST) if now.tzinfo else now.replace(tzinfo=IST)
         self.data["tavily_cache"][key] = {
             "results": list(results),
